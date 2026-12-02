@@ -1,0 +1,163 @@
+"""Left navigation sidebar showing standard user locations and logical drives."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from pathlib import Path
+
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon
+from PySide6.QtWidgets import QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+
+from omnifile.core.formatting import format_size
+from omnifile.core.locations import discover_drives, get_standard_locations
+from omnifile.core.models import DriveInfo, LocationEntry
+
+_PATH_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+def _norm_path(path: Path) -> str:
+    """Normalize a Path for case-insensitive Windows sidebar matching."""
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+class SidebarWidget(QWidget):
+    """Sidebar displaying standard locations (Home, Desktop, etc.) and available drives."""
+
+    location_selected = Signal(object)
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        locations_provider: Callable[[], list[LocationEntry]] = get_standard_locations,
+        drives_provider: Callable[[], list[DriveInfo]] = discover_drives,
+    ) -> None:
+        super().__init__(parent)
+        self._locations_provider = locations_provider
+        self._drives_provider = drives_provider
+        self._path_items: dict[str, QTreeWidgetItem] = {}
+
+        self.setObjectName("SidebarWidget")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self._tree = QTreeWidget(self)
+        self._tree.setObjectName("SidebarTree")
+        self._tree.setHeaderHidden(True)
+        self._tree.setRootIsDecorated(False)
+        self._tree.setIndentation(10)
+        self._tree.setIconSize(QSize(18, 18))
+        self._tree.setUniformRowHeights(True)
+        self._tree.setExpandsOnDoubleClick(False)
+        self._tree.itemClicked.connect(self._on_item_clicked)
+
+        layout.addWidget(self._tree)
+        self.refresh_locations()
+
+    def _standard_icon(self, pixmap: QStyle.StandardPixmap) -> QIcon:
+        return self.style().standardIcon(pixmap)
+
+    def _location_icon(self, kind: str) -> QIcon:
+        mapping = {
+            "home": QStyle.StandardPixmap.SP_DirHomeIcon,
+            "desktop": QStyle.StandardPixmap.SP_DesktopIcon,
+            "documents": QStyle.StandardPixmap.SP_DirIcon,
+            "downloads": QStyle.StandardPixmap.SP_ArrowDown,
+            "pictures": QStyle.StandardPixmap.SP_DirIcon,
+        }
+        return self._standard_icon(mapping.get(kind, QStyle.StandardPixmap.SP_DirIcon))
+
+    def _drive_icon(self, drive_type: str) -> QIcon:
+        mapping = {
+            "cdrom": QStyle.StandardPixmap.SP_DriveDVDIcon,
+            "network": QStyle.StandardPixmap.SP_DriveNetIcon,
+        }
+        return self._standard_icon(mapping.get(drive_type, QStyle.StandardPixmap.SP_DriveHDIcon))
+
+    def _make_section_header(self, title: str) -> QTreeWidgetItem:
+        header = QTreeWidgetItem([title])
+        header.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        font = QFont(header.font(0))
+        font.setBold(True)
+        font.setPointSize(max(8, font.pointSize() - 1))
+        header.setFont(0, font)
+        header.setForeground(0, QBrush(QColor("#64748b")))
+        return header
+
+    def refresh_locations(self) -> None:
+        """Populate Quick Access locations and mounted drives safely."""
+        with QSignalBlocker(self._tree):
+            self._tree.clear()
+            self._path_items.clear()
+
+            quick_header = self._make_section_header("Quick Access")
+            self._tree.addTopLevelItem(quick_header)
+
+            for loc in self._locations_provider():
+                label = loc.name if loc.exists else f"{loc.name} (Unavailable)"
+                item = QTreeWidgetItem([label])
+                item.setIcon(0, self._location_icon(loc.kind))
+                item.setData(0, _PATH_ROLE, loc.path)
+                item.setToolTip(
+                    0,
+                    str(loc.path) if loc.exists else f"Unavailable: {loc.path}",
+                )
+                if not loc.exists:
+                    item.setForeground(0, QBrush(QColor("#94a3b8")))
+                quick_header.addChild(item)
+                self._path_items.setdefault(_norm_path(loc.path), item)
+
+            drives_header = self._make_section_header("This PC")
+            self._tree.addTopLevelItem(drives_header)
+
+            for drive in self._drives_provider():
+                if drive.label:
+                    text = f"{drive.label} ({drive.letter})"
+                else:
+                    text = f"Drive ({drive.letter})"
+                if not drive.is_accessible:
+                    text = f"{text} (Unavailable)"
+
+                item = QTreeWidgetItem([text])
+                item.setIcon(0, self._drive_icon(drive.drive_type))
+                item.setData(0, _PATH_ROLE, drive.path)
+
+                if drive.is_accessible and drive.total_bytes is not None:
+                    free_str = format_size(drive.free_bytes)
+                    total_str = format_size(drive.total_bytes)
+                    item.setToolTip(0, f"{drive.path} — {free_str} free of {total_str}")
+                elif not drive.is_accessible:
+                    item.setForeground(0, QBrush(QColor("#94a3b8")))
+                    item.setToolTip(0, drive.error or f"Unavailable: {drive.path}")
+                else:
+                    item.setToolTip(0, str(drive.path))
+
+                drives_header.addChild(item)
+                self._path_items.setdefault(_norm_path(drive.path), item)
+
+            quick_header.setExpanded(True)
+            drives_header.setExpanded(True)
+
+    def highlight_path(self, path: Path) -> None:
+        """Highlight the sidebar item matching `path`, or clear selection if none matches."""
+        key = _norm_path(path)
+        item = self._path_items.get(key)
+        with QSignalBlocker(self._tree):
+            if item is not None:
+                self._tree.setCurrentItem(item)
+            else:
+                self._tree.clearSelection()
+                self._tree.setCurrentItem(None)
+
+    def _on_item_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        target = item.data(0, _PATH_ROLE)
+        if isinstance(target, Path):
+            self.location_selected.emit(target)
+
+    def item_count(self) -> int:
+        """Return total number of navigable location and drive items."""
+        return len(self._path_items)

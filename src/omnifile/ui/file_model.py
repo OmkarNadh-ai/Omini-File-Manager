@@ -17,6 +17,19 @@ SORT_ROLE = Qt.ItemDataRole.UserRole + 2
 _COLUMNS: tuple[str, ...] = ("Name", "Type", "Size", "Date Modified")
 
 
+def _format_entry_tooltip(entry: FileEntry) -> str:
+    """Build a concise tooltip string from existing FileEntry metadata."""
+    type_label = classify_file_type(entry.extension, is_dir=entry.is_dir)
+    modified_label = format_timestamp(entry.modified_at)
+    if entry.is_dir:
+        return f"{entry.name}\nType: {type_label}\nModified: {modified_label}\n{entry.path}"
+    size_label = format_size(entry.size_bytes, is_dir=False)
+    return (
+        f"{entry.name}\nType: {type_label}\nSize: {size_label}\n"
+        f"Modified: {modified_label}\n{entry.path}"
+    )
+
+
 class FileTableModel(QAbstractTableModel):
     """Table model displaying Name, Type, Size, and Date Modified for FileEntry items."""
 
@@ -69,7 +82,7 @@ class FileTableModel(QAbstractTableModel):
             return self._entries[row]
         return None
 
-    def _icon_for_entry(self, entry: FileEntry) -> QIcon:
+    def icon_for_entry(self, entry: FileEntry) -> QIcon:
         """Return a cached native icon without probing locked or slow target files."""
         key = (entry.is_dir, "" if entry.is_dir else entry.extension)
         cached = self._icon_cache.get(key)
@@ -123,7 +136,7 @@ class FileTableModel(QAbstractTableModel):
                 return entry.modified_at.timestamp() if entry.modified_at is not None else 0.0
 
         if role == Qt.ItemDataRole.DecorationRole and col == 0:
-            return self._icon_for_entry(entry)
+            return self.icon_for_entry(entry)
 
         if role == Qt.ItemDataRole.TextAlignmentRole:
             if col == 2:
@@ -131,18 +144,58 @@ class FileTableModel(QAbstractTableModel):
             return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         if role == Qt.ItemDataRole.ToolTipRole:
-            return str(entry.path)
+            return _format_entry_tooltip(entry)
 
         return None
 
 
 class FileSortProxyModel(QSortFilterProxyModel):
-    """Sort proxy that keeps folders grouped before files and compares typed sort keys."""
+    """Sort and live-filter proxy sharing a single FileTableModel across List and Grid views."""
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        self._search_query = ""
+        self._raw_search_query = ""
         self.setSortRole(SORT_ROLE)
         self.setDynamicSortFilter(True)
+
+    def search_query(self) -> str:
+        """Return the current normalized in-memory search query."""
+        return self._search_query
+
+    def raw_search_query(self) -> str:
+        """Return the active trimmed search query currently applied by the proxy."""
+        return self._raw_search_query
+
+    def set_search_query(self, query: str) -> None:
+        """Filter already-loaded entries case-insensitively by filename."""
+        raw = query.strip()
+        normalized = raw.casefold()
+        if normalized == self._search_query and raw == self._raw_search_query:
+            return
+        if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
+            self.beginFilterChange()
+            self._search_query = normalized
+            self._raw_search_query = raw
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self._search_query = normalized
+            self._raw_search_query = raw
+            self.invalidateFilter()
+
+    def filterAcceptsRow(
+        self,
+        source_row: int,
+        source_parent: QModelIndex,  # noqa: ARG002
+    ) -> bool:
+        if not self._search_query:
+            return True
+        model = self.sourceModel()
+        if isinstance(model, FileTableModel):
+            entry = model.entry_at(source_row)
+            if entry is not None:
+                return self._search_query in entry.name.casefold()
+        return True
 
     def lessThan(self, source_left: QModelIndex, source_right: QModelIndex) -> bool:
         left_entry = source_left.data(ENTRY_ROLE)

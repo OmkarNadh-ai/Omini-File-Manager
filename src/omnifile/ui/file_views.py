@@ -1,13 +1,43 @@
-"""List view widget for browsing files and folders."""
+"""List and Grid view widgets sharing a single Qt directory model."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QModelIndex, QSize, Qt, Signal
+from PySide6.QtCore import QItemSelectionModel, QModelIndex, QSize, Qt, Signal
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableView, QWidget
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHeaderView,
+    QLabel,
+    QListView,
+    QPushButton,
+    QStyle,
+    QTableView,
+    QVBoxLayout,
+    QWidget,
+)
 
 from omnifile.core.models import FileEntry
 from omnifile.ui.file_model import FileSortProxyModel, FileTableModel
+
+
+def _selected_entries_from_view(
+    selection_model: QItemSelectionModel | None,
+    proxy_model: FileSortProxyModel,
+) -> list[FileEntry]:
+    """Resolve currently selected rows from a shared selection model across List and Grid views."""
+    if selection_model is None:
+        return []
+    entries: list[FileEntry] = []
+    seen_rows: set[int] = set()
+    for index in selection_model.selectedIndexes():
+        row = index.row()
+        if row in seen_rows:
+            continue
+        seen_rows.add(row)
+        entry = proxy_model.entry_at_proxy_index(proxy_model.index(row, 0))
+        if entry is not None:
+            entries.append(entry)
+    return entries
 
 
 class FileListView(QTableView):
@@ -26,7 +56,8 @@ class FileListView(QTableView):
         self._table_model = table_model
         self._proxy_model = proxy_model
 
-        self._proxy_model.setSourceModel(self._table_model)
+        if self._proxy_model.sourceModel() is not self._table_model:
+            self._proxy_model.setSourceModel(self._table_model)
         self.setModel(self._proxy_model)
 
         self.setObjectName("FileListView")
@@ -62,12 +93,7 @@ class FileListView(QTableView):
 
     def selected_entries(self) -> list[FileEntry]:
         """Return the currently selected FileEntry items in display order."""
-        entries: list[FileEntry] = []
-        for index in self.selectionModel().selectedRows():
-            entry = self._proxy_model.entry_at_proxy_index(index)
-            if entry is not None:
-                entries.append(entry)
-        return entries
+        return _selected_entries_from_view(self.selectionModel(), self._proxy_model)
 
     def _on_double_clicked(self, index: QModelIndex) -> None:
         entry = self._proxy_model.entry_at_proxy_index(index)
@@ -84,3 +110,114 @@ class FileListView(QTableView):
                 self.entry_activated.emit(selected[0])
                 return
         super().keyPressEvent(event)
+
+
+class FileGridView(QListView):
+    """QListView-based icon grid view sharing the active FileSortProxyModel."""
+
+    entry_activated = Signal(object)
+
+    def __init__(
+        self,
+        proxy_model: FileSortProxyModel,
+        selection_model: QItemSelectionModel | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._proxy_model = proxy_model
+
+        self.setObjectName("FileGridView")
+        self.setModel(self._proxy_model)
+        if selection_model is not None:
+            self.setSelectionModel(selection_model)
+
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setMovement(QListView.Movement.Static)
+        self.setWrapping(True)
+        self.setWordWrap(True)
+        self.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.setIconSize(QSize(48, 48))
+        self.setGridSize(QSize(116, 104))
+        self.setSpacing(8)
+        self.setUniformItemSizes(True)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+
+        self.doubleClicked.connect(self._on_double_clicked)
+
+    def selected_entries(self) -> list[FileEntry]:
+        """Return the currently selected FileEntry items in display order."""
+        return _selected_entries_from_view(self.selectionModel(), self._proxy_model)
+
+    def _on_double_clicked(self, index: QModelIndex) -> None:
+        entry = self._proxy_model.entry_at_proxy_index(index)
+        if entry is not None:
+            self.entry_activated.emit(entry)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            selected = self.selected_entries()
+            if len(selected) == 1:
+                self.entry_activated.emit(selected[0])
+                return
+        super().keyPressEvent(event)
+
+
+class EmptyStateWidget(QWidget):
+    """Centered empty-folder or no-search-results placeholder."""
+
+    clear_search_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("EmptyStateWidget")
+
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.setSpacing(8)
+        layout.setContentsMargins(24, 24, 24, 24)
+
+        self._icon_label = QLabel(self)
+        self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_label.setPixmap(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon).pixmap(40, 40)
+        )
+
+        self._title_label = QLabel("This folder is empty", self)
+        self._title_label.setObjectName("EmptyStateTitle")
+        self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._subtitle_label = QLabel("", self)
+        self._subtitle_label.setObjectName("EmptyStateSubtitle")
+        self._subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._subtitle_label.setWordWrap(True)
+
+        self._clear_button = QPushButton("Clear search", self)
+        self._clear_button.setObjectName("EmptyStateClearButton")
+        self._clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_button.clicked.connect(self.clear_search_requested.emit)
+        self._clear_button.setVisible(False)
+
+        layout.addWidget(self._icon_label)
+        layout.addWidget(self._title_label)
+        layout.addWidget(self._subtitle_label)
+        layout.addWidget(self._clear_button, 0, Qt.AlignmentFlag.AlignCenter)
+
+    def set_empty_folder(self) -> None:
+        """Display the empty-directory state."""
+        self._icon_label.setPixmap(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon).pixmap(40, 40)
+        )
+        self._title_label.setText("This folder is empty")
+        self._subtitle_label.setText("There are no visible items in this directory.")
+        self._clear_button.setVisible(False)
+
+    def set_no_search_results(self, query: str) -> None:
+        """Display the no-search-matches state with a quick clear button."""
+        self._icon_label.setPixmap(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView).pixmap(40, 40)
+        )
+        self._title_label.setText("No matching items found")
+        self._subtitle_label.setText(f'No files or folders match "{query}".')
+        self._clear_button.setVisible(True)

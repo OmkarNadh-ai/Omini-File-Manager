@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omnifile-manager"
+version = "0.1.0"
+description = "A modern, safety-first Windows desktop file manager built with Python and PySide6."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "PySide6>=6.8",
+    "Send2Trash>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "PyInstaller>=6.10",
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

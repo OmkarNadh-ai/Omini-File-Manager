@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
@@ -12,6 +13,7 @@ from pathlib import Path
 from omnifile.core.models import AppPreferences, RecentFileRecord
 
 _SCHEMA_VERSION = "1"
+_DEFAULT_THEME = "dark"
 _VALID_THEMES = frozenset({"light", "dark"})
 _VALID_VIEW_MODES = frozenset({"list", "grid"})
 _VALID_SORT_FIELDS = frozenset({"name", "type", "size", "modified"})
@@ -85,6 +87,14 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _stat_if_exists(path: Path) -> os.stat_result | None:
+    """Return `os.stat(path)` or `None` only when `FileNotFoundError` indicates absence."""
+    try:
+        return os.stat(path)
+    except FileNotFoundError:
+        return None
+
+
 class DatabaseManager:
     """Manages SQLite initialization, preferences, and recent file history."""
 
@@ -98,12 +108,25 @@ class DatabaseManager:
         self.connect_timeout = connect_timeout
         self.initialize()
 
+    @staticmethod
+    def _ensure_parent_directory(parent: Path) -> None:
+        """Ensure `parent` exists and is a directory without silent mkdir/exists suppression."""
+        parent_stat = _stat_if_exists(parent)
+        if parent_stat is None:
+            parent.mkdir(parents=True, exist_ok=True)
+            return
+        if not stat.S_ISDIR(parent_stat.st_mode):
+            raise DatabaseAccessError(
+                f"Database parent path '{parent}' points to a file, not a directory."
+            )
+
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         """Open a SQLite connection with safe transaction handling and error translation."""
         try:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            if self.db_path.exists() and self.db_path.is_dir():
+            self._ensure_parent_directory(self.db_path.parent)
+            db_stat = _stat_if_exists(self.db_path)
+            if db_stat is not None and stat.S_ISDIR(db_stat.st_mode):
                 raise DatabaseAccessError(
                     f"Database path '{self.db_path}' points to a directory, not a file."
                 )
@@ -124,7 +147,8 @@ class DatabaseManager:
     def initialize(self) -> None:
         """Verify existing DB integrity without overwriting data and ensure schema exists."""
         with self._connection() as conn:
-            if self.db_path.exists() and self.db_path.stat().st_size > 0:
+            db_stat = _stat_if_exists(self.db_path)
+            if db_stat is not None and db_stat.st_size > 0:
                 check_row = conn.execute("PRAGMA quick_check(1)").fetchone()
                 status = str(check_row[0]).lower() if check_row is not None else ""
                 if status != "ok":
@@ -175,6 +199,19 @@ class DatabaseManager:
                 (_SCHEMA_VERSION,),
             )
 
+            # Seed the default Dark Liquid Glass theme only for genuinely fresh installations
+            # (empty preferences and recent_files). Existing databases keep their saved state untouched.
+            has_preferences = conn.execute("SELECT 1 FROM preferences LIMIT 1").fetchone() is not None
+            has_recent = conn.execute("SELECT 1 FROM recent_files LIMIT 1").fetchone() is not None
+            if not has_preferences and not has_recent:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO preferences (key, value, updated_at)
+                    VALUES ('theme', ?, ?)
+                    """,
+                    (_DEFAULT_THEME, _utc_now_iso()),
+                )
+
     def get_preference(self, key: str, default: str | None = None) -> str | None:
         """Fetch a raw preference value by key."""
         with self._connection() as conn:
@@ -199,15 +236,28 @@ class DatabaseManager:
                 (key, value, now),
             )
 
+    @staticmethod
+    def _sanitize_theme(raw_value: str | None) -> str:
+        """Resolve stored theme value to a supported preset, falling back to dark."""
+        if isinstance(raw_value, str):
+            normalized = raw_value.strip().lower()
+            if normalized in _VALID_THEMES:
+                return normalized
+        return _DEFAULT_THEME
+
     def load_preferences(self) -> AppPreferences:
-        """Load typed application preferences with safe defaults."""
+        """Load typed application preferences with safe defaults.
+
+        Migration & fallback rule:
+        - Explicitly saved `light` or `dark` preferences are preserved.
+        - Missing or invalid `theme` values fall back to `dark` in memory without
+          overwriting existing database rows.
+        """
         with self._connection() as conn:
             rows = conn.execute("SELECT key, value FROM preferences").fetchall()
         raw = {row["key"]: row["value"] for row in rows}
 
-        theme = raw.get("theme", "light")
-        if theme not in _VALID_THEMES:
-            theme = "light"
+        theme = self._sanitize_theme(raw.get("theme"))
 
         view_mode = raw.get("view_mode", "list")
         if view_mode not in _VALID_VIEW_MODES:
@@ -229,7 +279,7 @@ class DatabaseManager:
 
     def save_preferences(self, prefs: AppPreferences) -> None:
         """Persist all fields of AppPreferences atomically."""
-        theme = prefs.theme if prefs.theme in _VALID_THEMES else "light"
+        theme = self._sanitize_theme(prefs.theme)
         view_mode = prefs.view_mode if prefs.view_mode in _VALID_VIEW_MODES else "list"
         sort_by = prefs.sort_by if prefs.sort_by in _VALID_SORT_FIELDS else "name"
 

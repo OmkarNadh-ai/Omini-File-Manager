@@ -90,7 +90,7 @@ class SearchResult:
 class AppPreferences:
     """User preferences persisted in SQLite."""
 
-    theme: str = "light"
+    theme: str = "dark"
     view_mode: str = "list"
     last_directory: str | None = None
     show_hidden: bool = False

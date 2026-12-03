@@ -15,9 +15,16 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QStackedWidget,
-    QStyle,
     QWidget,
 )
+
+from omnifile.ui.animations import (
+    DURATION_DETAILS_MS,
+    animate_opacity,
+    stop_widget_animations,
+)
+from omnifile.ui.icons import get_icon
+from omnifile.ui.theme import ThemeTokens, get_active_tokens
 
 
 class _AddressLineEdit(QLineEdit):
@@ -42,6 +49,7 @@ class BreadcrumbBar(QWidget):
         self.setObjectName("BreadcrumbBar")
 
         self._current_path: Path | None = None
+        self._trail_key: str | None = None
         self._segments: list[tuple[str, Path]] = []
 
         outer = QHBoxLayout(self)
@@ -81,12 +89,16 @@ class BreadcrumbBar(QWidget):
         self._edit_button = QPushButton(self)
         self._edit_button.setObjectName("EditPathButton")
         self._edit_button.setToolTip("Edit path (Ctrl+L)")
-        self._edit_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogListView))
         self._edit_button.setFixedSize(30, 32)
         self._edit_button.clicked.connect(self.activate_path_editor)
 
         outer.addWidget(self._stack, 1)
         outer.addWidget(self._edit_button)
+        self.apply_theme(get_active_tokens())
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Refresh themed icons to match `tokens`."""
+        self._edit_button.setIcon(get_icon("edit_path", color=tokens.text_muted, size=15))
 
     def current_path(self) -> Path | None:
         """Return the currently displayed path."""
@@ -96,17 +108,34 @@ class BreadcrumbBar(QWidget):
         """Return the current list of (label, target_path) breadcrumb segments."""
         return list(self._segments)
 
+    def trail_container(self) -> QWidget:
+        """Return the clickable breadcrumb trail container widget."""
+        return self._trail_container
+
     def set_path(self, path: Path) -> None:
         """Rebuild clickable breadcrumb segments for `path`."""
         normalized = Path(os.path.abspath(str(path)))
+        new_key = f"dir:{os.path.normcase(str(normalized))}"
+        changed = self._trail_key is not None and self._trail_key != new_key
+        self._trail_key = new_key
         self._current_path = normalized
         self._segments = self._build_segments(normalized)
         self._rebuild_trail()
         self._path_edit.setText(str(normalized))
         self._stack.setCurrentIndex(0)
+        if changed:
+            animate_opacity(
+                self._trail_container,
+                start_opacity=0.35,
+                end_opacity=1.0,
+                duration_ms=DURATION_DETAILS_MS,
+            )
 
     def set_virtual_location(self, title: str, *, tooltip: str = "") -> None:
         """Display a non-filesystem location label while keeping Ctrl+L path entry active."""
+        new_key = f"virtual:{title}"
+        changed = self._trail_key is not None and self._trail_key != new_key
+        self._trail_key = new_key
         self._current_path = None
         self._segments = []
         self._clear_trail_widgets()
@@ -122,9 +151,17 @@ class BreadcrumbBar(QWidget):
 
         self._path_edit.clear()
         self._stack.setCurrentIndex(0)
+        if changed:
+            animate_opacity(
+                self._trail_container,
+                start_opacity=0.35,
+                end_opacity=1.0,
+                duration_ms=DURATION_DETAILS_MS,
+            )
 
     def activate_path_editor(self) -> None:
         """Switch to the editable path input and focus it."""
+        stop_widget_animations(self._trail_container, restore=True)
         if self._current_path is not None:
             self._path_edit.setText(str(self._current_path))
         self._stack.setCurrentIndex(1)

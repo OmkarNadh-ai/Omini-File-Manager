@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
-    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -35,218 +34,14 @@ from omnifile.core.models import (
     StorageProgress,
 )
 from omnifile.core.storage_analysis import get_drive_storage_summaries
+from omnifile.ui.icons import get_icon
 from omnifile.ui.storage_charts import (
     CategoryDistributionWidget,
     FolderSizeBarChart,
     StorageUsageBar,
 )
 from omnifile.ui.storage_worker import StorageScanLoader
-
-_STORAGE_VIEW_STYLESHEET = """
-QWidget#StorageAnalysisView {
-    background-color: #f8fafc;
-    color: #0f172a;
-}
-QScrollArea#StorageScrollArea {
-    background-color: #f8fafc;
-    border: none;
-}
-QWidget#StorageContentWidget {
-    background-color: #f8fafc;
-}
-QLabel#StoragePageTitle {
-    font-size: 18px;
-    font-weight: 600;
-    color: #0f172a;
-}
-QLabel#StoragePageSubtitle {
-    font-size: 12px;
-    color: #64748b;
-}
-QFrame#StorageSectionCard, QFrame#StorageStateCard {
-    background-color: #ffffff;
-    border: 1px solid #e2e8f0;
-    border-radius: 8px;
-}
-QFrame#StorageDriveCard {
-    background-color: #f8fafc;
-    border: 1px solid #e2e8f0;
-    border-radius: 6px;
-}
-QFrame#StorageMetricCard {
-    background-color: #ffffff;
-    border: 1px solid #e2e8f0;
-    border-radius: 8px;
-}
-QLabel#StorageSectionTitle {
-    font-size: 14px;
-    font-weight: 600;
-    color: #1e293b;
-}
-QLabel#StorageSectionSubtitle {
-    font-size: 12px;
-    color: #64748b;
-}
-QLabel#StorageDriveTitle {
-    font-size: 13px;
-    font-weight: 600;
-    color: #0f172a;
-}
-QLabel#StorageDriveTypeBadge {
-    background-color: #e2e8f0;
-    color: #334155;
-    border-radius: 4px;
-    padding: 2px 6px;
-    font-size: 11px;
-    font-weight: 600;
-}
-QLabel#StorageDriveMeta {
-    font-size: 12px;
-    color: #475569;
-}
-QLabel#StorageDriveUnavailable {
-    font-size: 12px;
-    color: #b45309;
-}
-QFrame#StorageSelectedPathFrame {
-    background-color: #f8fafc;
-    border: 1px solid #cbd5e1;
-    border-radius: 6px;
-    padding: 4px 10px;
-}
-QLabel#StorageSelectedPathLabel {
-    color: #1e293b;
-    font-size: 12px;
-}
-QPushButton#StoragePrimaryButton {
-    background-color: #2563eb;
-    border: 1px solid #1d4ed8;
-    border-radius: 6px;
-    padding: 6px 14px;
-    color: #ffffff;
-    font-weight: 600;
-}
-QPushButton#StoragePrimaryButton:hover:enabled {
-    background-color: #1d4ed8;
-}
-QPushButton#StoragePrimaryButton:pressed:enabled {
-    background-color: #1e40af;
-}
-QPushButton#StoragePrimaryButton:disabled {
-    background-color: #cbd5e1;
-    border-color: #cbd5e1;
-    color: #64748b;
-}
-QPushButton#StorageSecondaryButton {
-    background-color: #ffffff;
-    border: 1px solid #cbd5e1;
-    border-radius: 6px;
-    padding: 6px 12px;
-    color: #1e293b;
-    font-weight: 500;
-}
-QPushButton#StorageSecondaryButton:hover:enabled {
-    background-color: #f1f5f9;
-}
-QPushButton#StorageSecondaryButton:disabled {
-    background-color: #f8fafc;
-    color: #94a3b8;
-}
-QPushButton#StorageCancelButton {
-    background-color: #ffffff;
-    border: 1px solid #cbd5e1;
-    border-radius: 6px;
-    padding: 6px 12px;
-    color: #991b1b;
-    font-weight: 500;
-}
-QPushButton#StorageCancelButton:hover:enabled {
-    background-color: #fef2f2;
-    border-color: #fecaca;
-}
-QPushButton#StorageCancelButton:disabled {
-    background-color: #f8fafc;
-    border-color: #e2e8f0;
-    color: #94a3b8;
-}
-QProgressBar#StorageProgressBar {
-    background-color: #e2e8f0;
-    border: none;
-    border-radius: 3px;
-    min-height: 6px;
-    max-height: 6px;
-}
-QProgressBar#StorageProgressBar::chunk {
-    background-color: #2563eb;
-    border-radius: 3px;
-}
-QLabel#StorageStatusLabel {
-    color: #475569;
-    font-size: 12px;
-}
-QFrame#StorageNoticeBanner[severity="warning"] {
-    background-color: #fef3c7;
-    border: 1px solid #fcd34d;
-    border-radius: 6px;
-    padding: 6px 10px;
-}
-QLabel#StorageNoticeLabel[severity="warning"] {
-    color: #92400e;
-    font-size: 12px;
-}
-QFrame#StorageNoticeBanner[severity="error"] {
-    background-color: #fef2f2;
-    border: 1px solid #fecaca;
-    border-radius: 6px;
-    padding: 6px 10px;
-}
-QLabel#StorageNoticeLabel[severity="error"] {
-    color: #991b1b;
-    font-size: 12px;
-}
-QLabel#StorageStateTitle {
-    font-size: 15px;
-    font-weight: 600;
-    color: #1e293b;
-}
-QLabel#StorageStateBody {
-    font-size: 12px;
-    color: #64748b;
-}
-QLabel#StorageMetricTitle {
-    font-size: 12px;
-    font-weight: 600;
-    color: #64748b;
-}
-QLabel#StorageMetricValue {
-    font-size: 20px;
-    font-weight: 600;
-    color: #0f172a;
-}
-QLabel#StorageMetricCaption {
-    font-size: 11px;
-    color: #64748b;
-}
-QTableWidget#StorageRankedTable {
-    background-color: #ffffff;
-    border: 1px solid #e2e8f0;
-    border-radius: 6px;
-    gridline-color: #f1f5f9;
-    selection-background-color: #dbeafe;
-    selection-color: #1e3a8a;
-    color: #0f172a;
-    outline: none;
-}
-QTableWidget#StorageRankedTable QHeaderView::section {
-    background-color: #f8fafc;
-    color: #475569;
-    font-weight: 600;
-    padding: 6px 8px;
-    border: none;
-    border-bottom: 1px solid #e2e8f0;
-    border-right: 1px solid #f1f5f9;
-}
-"""
+from omnifile.ui.theme import ThemeTokens, get_active_tokens
 
 _UNAVAILABLE_ERROR_PREFIXES = (
     "Folder does not exist",
@@ -370,6 +165,10 @@ class _DriveSummaryCard(QFrame):
         """Return the drive summary bound to this card."""
         return self._summary
 
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Update usage bar theme tokens and repaint."""
+        self._usage_bar.apply_theme(tokens)
+
 
 class _MetricCard(QFrame):
     """Single KPI metric tile for total logical size, file count, or folder count."""
@@ -482,7 +281,8 @@ class StorageAnalysisView(QWidget):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("StorageAnalysisView")
-        self.setStyleSheet(_STORAGE_VIEW_STYLESHEET)
+        self._tokens: ThemeTokens = get_active_tokens()
+        self._state_icon_labels: list[tuple[QLabel, str, int]] = []
 
         self._owns_loader = loader is None
         self._loader = loader if loader is not None else StorageScanLoader(self)
@@ -594,10 +394,8 @@ class StorageAnalysisView(QWidget):
         path_frame_layout.setSpacing(6)
 
         folder_icon_label = QLabel(path_frame)
-        folder_icon_label.setPixmap(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon).pixmap(16, 16)
-        )
         folder_icon_label.setFixedSize(16, 16)
+        self._register_themed_icon(folder_icon_label, "folder", 16)
 
         self._selected_path_label = _ElidedPathLabel("No folder selected", path_frame)
         self._selected_path_label.setObjectName("StorageSelectedPathLabel")
@@ -668,7 +466,7 @@ class StorageAnalysisView(QWidget):
                     "Use Select Folder... to choose a folder, then click Analyze Folder "
                     "to compute size, largest files, largest folders, and file-type distribution."
                 ),
-                icon_pixmap=QStyle.StandardPixmap.SP_DirOpenIcon,
+                icon_name="storage",
             )
         )
 
@@ -680,7 +478,7 @@ class StorageAnalysisView(QWidget):
         ) = self._build_dynamic_state_card(
             title="Ready to Analyze Folder",
             body="Click Analyze Folder to start scanning the selected directory.",
-            icon_pixmap=QStyle.StandardPixmap.SP_DirIcon,
+            icon_name="folder",
         )
         self._results_stack.addWidget(self._selected_state_page)
 
@@ -692,7 +490,7 @@ class StorageAnalysisView(QWidget):
         ) = self._build_dynamic_state_card(
             title="Analyzing Folder...",
             body="Scanning directory tree in the background. You can cancel at any time.",
-            icon_pixmap=QStyle.StandardPixmap.SP_BrowserReload,
+            icon_name="refresh",
         )
         self._results_stack.addWidget(self._scanning_state_page)
 
@@ -704,7 +502,7 @@ class StorageAnalysisView(QWidget):
         ) = self._build_dynamic_state_card(
             title="Folder Unavailable",
             body="The selected folder could not be analyzed.",
-            icon_pixmap=QStyle.StandardPixmap.SP_MessageBoxWarning,
+            icon_name="warning",
         )
         self._results_stack.addWidget(self._error_state_page)
 
@@ -716,7 +514,7 @@ class StorageAnalysisView(QWidget):
         ) = self._build_dynamic_state_card(
             title="Folder Is Empty",
             body="No files or subfolders were found inside the selected directory (0 B).",
-            icon_pixmap=QStyle.StandardPixmap.SP_MessageBoxInformation,
+            icon_name="info",
         )
         self._results_stack.addWidget(self._empty_state_page)
 
@@ -728,7 +526,7 @@ class StorageAnalysisView(QWidget):
         ) = self._build_dynamic_state_card(
             title="Scan Cancelled",
             body="The scan was cancelled before any files or subfolders were recorded.",
-            icon_pixmap=QStyle.StandardPixmap.SP_MessageBoxInformation,
+            icon_name="info",
         )
         self._results_stack.addWidget(self._cancelled_empty_page)
 
@@ -808,15 +606,37 @@ class StorageAnalysisView(QWidget):
         outer.addWidget(self._scroll)
         self._update_responsive_layout(force=True)
 
+    def _register_themed_icon(self, label: QLabel, icon_name: str, size: int) -> None:
+        self._state_icon_labels.append((label, icon_name, size))
+        color = self._tokens.warning if icon_name == "warning" else self._tokens.text_muted
+        dpr = max(1.0, float(label.devicePixelRatioF()))
+        label.setPixmap(
+            get_icon(icon_name, color=color, size=size, dpr=dpr).pixmap(QSize(size, size), dpr)
+        )
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Update Storage Analysis icons and QPainter chart widgets for `tokens`."""
+        self._tokens = tokens
+        for label, icon_name, size in self._state_icon_labels:
+            color = tokens.warning if icon_name == "warning" else tokens.text_muted
+            dpr = max(1.0, float(label.devicePixelRatioF()))
+            label.setPixmap(
+                get_icon(icon_name, color=color, size=size, dpr=dpr).pixmap(QSize(size, size), dpr)
+            )
+        for card in self._drive_card_widgets:
+            card.apply_theme(tokens)
+        self._category_chart.apply_theme(tokens)
+        self._folder_chart.apply_theme(tokens)
+
     def _build_state_card(
         self,
         *,
         title: str,
         body: str,
-        icon_pixmap: QStyle.StandardPixmap,
+        icon_name: str,
     ) -> QFrame:
         card, _, _ = self._build_dynamic_state_card(
-            title=title, body=body, icon_pixmap=icon_pixmap
+            title=title, body=body, icon_name=icon_name
         )
         return card
 
@@ -825,7 +645,7 @@ class StorageAnalysisView(QWidget):
         *,
         title: str,
         body: str,
-        icon_pixmap: QStyle.StandardPixmap,
+        icon_name: str,
     ) -> tuple[QFrame, QLabel, QLabel]:
         card = QFrame(self._results_stack)
         card.setObjectName("StorageStateCard")
@@ -836,7 +656,7 @@ class StorageAnalysisView(QWidget):
 
         icon_label = QLabel(card)
         icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_label.setPixmap(self.style().standardIcon(icon_pixmap).pixmap(36, 36))
+        self._register_themed_icon(icon_label, icon_name, 36)
 
         title_label = QLabel(title, card)
         title_label.setObjectName("StorageStateTitle")
@@ -952,6 +772,7 @@ class StorageAnalysisView(QWidget):
         self._drives_grid_host.setVisible(True)
         for summary in self._drive_summaries:
             card = _DriveSummaryCard(summary, self._drives_grid_host)
+            card.apply_theme(self._tokens)
             self._drive_card_widgets.append(card)
         self._relayout_drive_cards()
 

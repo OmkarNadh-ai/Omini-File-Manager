@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QListView,
     QPushButton,
-    QStyle,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -18,6 +17,8 @@ from PySide6.QtWidgets import (
 
 from omnifile.core.models import FileEntry
 from omnifile.ui.file_model import FileSortProxyModel, FileTableModel
+from omnifile.ui.icons import get_icon
+from omnifile.ui.theme import ThemeTokens, get_active_tokens
 
 
 def _selected_entries_from_view(
@@ -204,6 +205,8 @@ class EmptyStateWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("EmptyStateWidget")
+        self._tokens: ThemeTokens = get_active_tokens()
+        self._current_icon_name: str = "folder"
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(
             lambda pos: self.context_menu_requested.emit(self.mapToGlobal(pos), False)
@@ -216,9 +219,7 @@ class EmptyStateWidget(QWidget):
 
         self._icon_label = QLabel(self)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._icon_label.setPixmap(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon).pixmap(40, 40)
-        )
+        self._update_icon()
 
         self._title_label = QLabel("This folder is empty", self)
         self._title_label.setObjectName("EmptyStateTitle")
@@ -240,29 +241,39 @@ class EmptyStateWidget(QWidget):
         layout.addWidget(self._subtitle_label)
         layout.addWidget(self._clear_button, 0, Qt.AlignmentFlag.AlignCenter)
 
+    def _update_icon(self) -> None:
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        self._icon_label.setPixmap(
+            get_icon(self._current_icon_name, color=self._tokens.text_muted, size=40, dpr=dpr).pixmap(
+                QSize(40, 40), dpr
+            )
+        )
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Refresh empty-state placeholder icon to match `tokens`."""
+        self._tokens = tokens
+        self._update_icon()
+
     def set_empty_folder(self) -> None:
         """Display the empty-directory state."""
-        self._icon_label.setPixmap(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon).pixmap(40, 40)
-        )
+        self._current_icon_name = "folder"
+        self._update_icon()
         self._title_label.setText("This folder is empty")
         self._subtitle_label.setText("There are no visible items in this directory.")
         self._clear_button.setVisible(False)
 
     def set_empty_recent(self) -> None:
         """Display the empty Recent Files history state."""
-        self._icon_label.setPixmap(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView).pixmap(40, 40)
-        )
+        self._current_icon_name = "recent"
+        self._update_icon()
         self._title_label.setText("No recent files")
         self._subtitle_label.setText("Files you open will appear here for quick access.")
         self._clear_button.setVisible(False)
 
     def set_no_search_results(self, query: str) -> None:
         """Display the no-search-matches state with a quick clear button."""
-        self._icon_label.setPixmap(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView).pixmap(40, 40)
-        )
+        self._current_icon_name = "search"
+        self._update_icon()
         self._title_label.setText("No matching items found")
         self._subtitle_label.setText(f'No files or folders match "{query}".')
         self._clear_button.setVisible(True)

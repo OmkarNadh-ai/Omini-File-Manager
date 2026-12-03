@@ -55,7 +55,6 @@ class _NameInputDialog(QDialog):
 
         self._error_label = QLabel("", self)
         self._error_label.setObjectName("DialogValidationError")
-        self._error_label.setStyleSheet("color: #dc2626;")
         self._error_label.setWordWrap(True)
         self._error_label.setVisible(False)
 

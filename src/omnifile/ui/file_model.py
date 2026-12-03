@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QFileIconProvider
 
 from omnifile.core.formatting import classify_file_type, format_size, format_timestamp
 from omnifile.core.models import FileEntry
+from omnifile.ui.theme import ThemeTokens, get_active_tokens, parse_color
 
 ENTRY_ROLE = Qt.ItemDataRole.UserRole + 1
 SORT_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -52,6 +53,15 @@ class FileTableModel(QAbstractTableModel):
         self._icon_provider = QFileIconProvider()
         self._icon_cache: dict[tuple[bool, str], QIcon] = {}
         self._dimmed_icon_cache: dict[tuple[bool, str], QIcon] = {}
+        self._dimmed_foreground: QColor = parse_color(get_active_tokens().text_disabled)
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Update model disabled/cut item brush colors to match `tokens`."""
+        self._dimmed_foreground = parse_color(tokens.text_disabled)
+        if self._entries:
+            top_left = self.index(0, 0)
+            bottom_right = self.index(len(self._entries) - 1, len(_COLUMNS) - 1)
+            self.dataChanged.emit(top_left, bottom_right, [Qt.ItemDataRole.ForegroundRole])
 
     def is_recent_mode(self) -> bool:
         """Return True when displaying virtual Recent Files records."""
@@ -235,7 +245,7 @@ class FileTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ForegroundRole:
             if self.is_cut_entry(entry) or (self._recent_mode and entry.metadata_error):
-                return QBrush(QColor("#94a3b8"))
+                return QBrush(self._dimmed_foreground)
             return None
 
         if role == Qt.ItemDataRole.TextAlignmentRole:

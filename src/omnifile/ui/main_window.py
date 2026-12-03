@@ -19,10 +19,19 @@ from PySide6.QtCore import (
     Qt,
     QTimer,
     Signal,
+    Slot,
 )
-from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QKeyEvent, QKeySequence
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QCloseEvent,
+    QKeyEvent,
+    QKeySequence,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -35,7 +44,6 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStackedWidget,
     QStatusBar,
-    QStyle,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -49,345 +57,49 @@ from omnifile.core.models import DriveInfo, FileEntry, LocationEntry
 from omnifile.core.storage_analysis import get_drive_storage_summaries
 from omnifile.storage.database import DatabaseError, DatabaseManager
 from omnifile.ui import dialogs
+from omnifile.ui.animations import (
+    DURATION_FOLDER_NAV_MS,
+    DURATION_VIEW_SWITCH_MS,
+    animate_fade_slide,
+    animate_opacity,
+    stop_widget_animations,
+)
 from omnifile.ui.breadcrumbs import BreadcrumbBar
 from omnifile.ui.details_panel import DetailsPanel
 from omnifile.ui.file_actions import FileActionController
 from omnifile.ui.file_model import FileSortProxyModel, FileTableModel
 from omnifile.ui.file_views import EmptyStateWidget, FileGridView, FileListView
+from omnifile.ui.icons import get_icon
 from omnifile.ui.sidebar import SidebarWidget
 from omnifile.ui.storage_view import StorageAnalysisView
 from omnifile.ui.storage_worker import StorageScanLoader
-
-_WINDOW_STYLESHEET = """
-QMainWindow {
-    background-color: #f8fafc;
-}
-QToolBar#NavigationToolBar, QToolBar#CommandToolBar {
-    background-color: #ffffff;
-    border-bottom: 1px solid #e2e8f0;
-    padding: 5px 8px;
-    spacing: 4px;
-}
-QToolBar#CommandToolBar {
-    background-color: #f8fafc;
-    padding: 4px 8px;
-}
-QToolBar#NavigationToolBar QToolButton,
-QToolBar#CommandToolBar QToolButton {
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    padding: 4px 6px;
-    color: #1e293b;
-}
-QToolBar#NavigationToolBar QToolButton:hover:enabled,
-QToolBar#CommandToolBar QToolButton:hover:enabled {
-    background-color: #f1f5f9;
-    border-color: #cbd5e1;
-}
-QToolBar#CommandToolBar QToolButton:hover:enabled {
-    background-color: #e2e8f0;
-}
-QToolBar#NavigationToolBar QToolButton:pressed:enabled,
-QToolBar#NavigationToolBar QToolButton:checked,
-QToolBar#CommandToolBar QToolButton:pressed:enabled {
-    background-color: #dbeafe;
-    border-color: #93c5fd;
-    color: #1e3a8a;
-}
-QToolBar#CommandToolBar QToolButton:disabled {
-    color: #94a3b8;
-}
-QWidget#BreadcrumbBar {
-    background-color: #f8fafc;
-    border: 1px solid #cbd5e1;
-    border-radius: 6px;
-}
-QScrollArea#BreadcrumbScroll {
-    background-color: transparent;
-}
-QPushButton#BreadcrumbButton, QPushButton#BreadcrumbCurrentButton {
-    border: none;
-    border-radius: 4px;
-    padding: 4px 7px;
-    color: #334155;
-    background-color: transparent;
-}
-QPushButton#BreadcrumbCurrentButton {
-    font-weight: 600;
-    color: #0f172a;
-}
-QPushButton#BreadcrumbButton:hover, QPushButton#BreadcrumbCurrentButton:hover {
-    background-color: #e2e8f0;
-}
-QLabel#BreadcrumbSeparator {
-    color: #94a3b8;
-    padding: 0 2px;
-}
-QPushButton#EditPathButton {
-    border: none;
-    border-left: 1px solid #e2e8f0;
-    border-top-right-radius: 6px;
-    border-bottom-right-radius: 6px;
-    background-color: transparent;
-}
-QPushButton#EditPathButton:hover {
-    background-color: #e2e8f0;
-}
-QLineEdit#AddressLineEdit {
-    border: none;
-    padding: 4px 8px;
-    background-color: #ffffff;
-    color: #0f172a;
-}
-QFrame#SearchBarFrame {
-    background-color: #f8fafc;
-    border: 1px solid #cbd5e1;
-    border-radius: 6px;
-}
-QLineEdit#SearchLineEdit {
-    border: none;
-    background-color: transparent;
-    padding: 4px 6px;
-    color: #0f172a;
-}
-QPushButton#ClearSearchButton {
-    border: none;
-    border-left: 1px solid #e2e8f0;
-    border-top-right-radius: 6px;
-    border-bottom-right-radius: 6px;
-    padding: 4px 8px;
-    color: #475569;
-    background-color: transparent;
-}
-QPushButton#ClearSearchButton:hover:enabled {
-    background-color: #e2e8f0;
-    color: #0f172a;
-}
-QPushButton#ClearSearchButton:disabled {
-    color: #cbd5e1;
-}
-QTreeWidget#SidebarTree {
-    background-color: #f1f5f9;
-    border: none;
-    border-right: 1px solid #e2e8f0;
-    padding: 6px 4px;
-    outline: none;
-}
-QTreeWidget#SidebarTree::item {
-    padding: 5px 6px;
-    border-radius: 5px;
-    color: #1e293b;
-}
-QTreeWidget#SidebarTree::item:hover {
-    background-color: #e2e8f0;
-}
-QTreeWidget#SidebarTree::item:selected {
-    background-color: #dbeafe;
-    color: #1e3a8a;
-}
-QTableView#FileListView, QListView#FileGridView {
-    background-color: #ffffff;
-    border: none;
-    selection-background-color: #dbeafe;
-    selection-color: #1e3a8a;
-    color: #0f172a;
-    outline: none;
-}
-QTableView#FileListView::item {
-    padding: 4px 8px;
-}
-QListView#FileGridView::item {
-    padding: 6px;
-    border-radius: 6px;
-}
-QTableView#FileListView::item:hover, QListView#FileGridView::item:hover {
-    background-color: #f8fafc;
-}
-QHeaderView::section {
-    background-color: #ffffff;
-    color: #475569;
-    font-weight: 600;
-    padding: 6px 8px;
-    border: none;
-    border-bottom: 1px solid #e2e8f0;
-    border-right: 1px solid #f1f5f9;
-}
-QWidget#EmptyStateWidget {
-    background-color: #ffffff;
-}
-QLabel#EmptyStateTitle {
-    font-size: 15px;
-    font-weight: 600;
-    color: #1e293b;
-}
-QLabel#EmptyStateSubtitle {
-    color: #64748b;
-}
-QPushButton#EmptyStateClearButton {
-    background-color: #f1f5f9;
-    border: 1px solid #cbd5e1;
-    border-radius: 6px;
-    padding: 5px 12px;
-    color: #0f172a;
-}
-QPushButton#EmptyStateClearButton:hover {
-    background-color: #e2e8f0;
-}
-QWidget#DetailsPanel {
-    background-color: #f8fafc;
-    border-left: 1px solid #e2e8f0;
-}
-QLabel#DetailsPanelHeader {
-    background-color: #ffffff;
-    border-bottom: 1px solid #e2e8f0;
-    padding: 8px 14px;
-    font-weight: 600;
-    color: #334155;
-}
-QScrollArea#DetailsScrollArea {
-    background-color: #f8fafc;
-}
-QLabel#DetailsPlaceholderTitle {
-    font-size: 14px;
-    font-weight: 600;
-    color: #334155;
-}
-QLabel#DetailsPlaceholderHint {
-    color: #64748b;
-}
-QLabel#DetailsItemName {
-    font-size: 14px;
-    font-weight: 600;
-    color: #0f172a;
-}
-QLabel#DetailsFieldKey {
-    color: #64748b;
-    font-weight: 600;
-}
-QLabel#DetailsFieldValue {
-    color: #1e293b;
-}
-QLabel#DetailsWarningLabel {
-    background-color: #fef3c7;
-    border: 1px solid #fcd34d;
-    border-radius: 6px;
-    padding: 6px 8px;
-    color: #92400e;
-}
-QFrame#DetailsDivider {
-    color: #e2e8f0;
-}
-QLabel#DetailsSectionHeader {
-    color: #475569;
-    font-size: 12px;
-    font-weight: 600;
-}
-QLabel#PreviewImageLabel, QLabel#PreviewPdfLabel {
-    background-color: #ffffff;
-    border: 1px solid #e2e8f0;
-    border-radius: 6px;
-    padding: 4px;
-}
-QPlainTextEdit#PreviewTextEdit {
-    background-color: #ffffff;
-    border: 1px solid #e2e8f0;
-    border-radius: 6px;
-    color: #1e293b;
-    padding: 6px;
-}
-QLabel#PreviewNoticeLabel {
-    background-color: #fef3c7;
-    border: 1px solid #fcd34d;
-    border-radius: 4px;
-    padding: 4px 6px;
-    color: #92400e;
-    font-size: 11px;
-}
-QLabel#PreviewMetaLabel, QLabel#PreviewStatusLabel, QLabel#PreviewUnsupportedLabel, QLabel#PreviewPdfPageLabel {
-    color: #64748b;
-}
-QLabel#PreviewErrorLabel {
-    background-color: #fef2f2;
-    border: 1px solid #fecaca;
-    border-radius: 6px;
-    padding: 8px;
-    color: #991b1b;
-}
-QPushButton#PreviewPdfPrevButton, QPushButton#PreviewPdfNextButton {
-    background-color: #ffffff;
-    border: 1px solid #cbd5e1;
-    border-radius: 5px;
-    padding: 4px 10px;
-    color: #1e293b;
-}
-QPushButton#PreviewPdfPrevButton:hover:enabled, QPushButton#PreviewPdfNextButton:hover:enabled {
-    background-color: #f1f5f9;
-}
-QPushButton#PreviewPdfPrevButton:disabled, QPushButton#PreviewPdfNextButton:disabled {
-    color: #94a3b8;
-    background-color: #f8fafc;
-}
-QFrame#InlineNoticeBanner {
-    background-color: #fef3c7;
-    border-bottom: 1px solid #fcd34d;
-    padding: 4px 8px;
-}
-QLabel#InlineNoticeLabel {
-    color: #92400e;
-}
-QPushButton#SidebarRecentButton, QPushButton#SidebarStorageButton {
-    text-align: left;
-    background-color: #ffffff;
-    border: 1px solid #dbe4f0;
-    border-radius: 6px;
-    padding: 7px 10px;
-    margin-bottom: 4px;
-    font-weight: 600;
-    color: #1e293b;
-}
-QPushButton#SidebarRecentButton:hover, QPushButton#SidebarStorageButton:hover {
-    background-color: #eef2ff;
-    border-color: #bfdbfe;
-}
-QPushButton#SidebarRecentButton:checked, QPushButton#SidebarStorageButton:checked {
-    background-color: #dbeafe;
-    border-color: #93c5fd;
-    color: #1e40af;
-}
-QFrame#RecentFilesBanner {
-    background-color: #f8fafc;
-    border-bottom: 1px solid #e2e8f0;
-    padding: 4px 8px;
-}
-QLabel#RecentFilesBannerLabel {
-    color: #334155;
-    font-weight: 500;
-}
-QPushButton#RecentBannerButton {
-    background-color: #ffffff;
-    border: 1px solid #cbd5e1;
-    border-radius: 5px;
-    padding: 3px 10px;
-    color: #1e293b;
-}
-QPushButton#RecentBannerButton:hover:enabled {
-    background-color: #f1f5f9;
-}
-QPushButton#RecentBannerButton:disabled {
-    color: #94a3b8;
-    background-color: #f8fafc;
-}
-QStatusBar {
-    background-color: #ffffff;
-    border-top: 1px solid #e2e8f0;
-    color: #475569;
-}
-"""
+from omnifile.ui.theme import (
+    ThemeManager,
+    ThemeTokens,
+    get_active_theme_manager,
+    get_active_tokens,
+    normalize_theme_name,
+)
+from omnifile.ui.win_backdrop import (
+    DWMSBT_MAINWINDOW,
+    DWMWCP_ROUND,
+    BackdropResult,
+    apply_window_backdrop,
+)
 
 
 def _norm_path(path: Path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _is_strict_ancestor(ancestor: Path, descendant: Path) -> bool:
+    """Return True if `ancestor` sits strictly above `descendant` in the directory tree."""
+    try:
+        anc_parts = Path(_norm_path(ancestor)).parts
+        desc_parts = Path(_norm_path(descendant)).parts
+    except OSError:
+        return False
+    return len(anc_parts) < len(desc_parts) and desc_parts[: len(anc_parts)] == anc_parts
 
 
 def _confirm_clear_recent(parent: QWidget | None) -> bool:
@@ -481,6 +193,7 @@ class MainWindow(QMainWindow):
         confirm_clear_recent_fn: Callable[[QWidget | None], bool] = _confirm_clear_recent,
         storage_loader: StorageScanLoader | None = None,
         shutdown_wait_ms: int = 5000,
+        theme_manager: ThemeManager | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -497,7 +210,20 @@ class MainWindow(QMainWindow):
         self._confirm_clear_recent = confirm_clear_recent_fn
         self._shutdown_wait_ms = shutdown_wait_ms
         self._closing_in_progress = False
+        self._initialized = False
+        self._navigation_generation = 0
+        self._last_transition_direction: Literal["forward", "back"] | None = None
+        self._last_backdrop_result: BackdropResult | None = None
+        self._applied_backdrop_signature: tuple[object, ...] | None = None
         self._storage_loader_arg = storage_loader
+        self._theme_manager = (
+            theme_manager if theme_manager is not None else get_active_theme_manager()
+        )
+        self._tokens: ThemeTokens = (
+            self._theme_manager.tokens()
+            if self._theme_manager is not None
+            else get_active_tokens()
+        )
 
         if self._db is not None:
             try:
@@ -511,7 +237,6 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.resize(1120, 700)
         self.setMinimumSize(860, 540)
-        self.setStyleSheet(_WINDOW_STYLESHEET)
 
         self._table_model = FileTableModel(self)
         self._proxy_model = FileSortProxyModel(self)
@@ -534,9 +259,146 @@ class MainWindow(QMainWindow):
         self._build_status_bar()
         self._install_shortcut_guards()
         self._connect_signals()
+        self.apply_theme(self._tokens)
+        if self._theme_manager is not None:
+            self._theme_manager.theme_changed.connect(self.apply_theme)
 
         self.set_view_mode(self._view_mode, persist=False)
         self._load_initial_directory(initial_dir)
+        self._initialized = True
+
+    def _apply_action_icons(self, tokens: ThemeTokens) -> None:
+        nav_color = tokens.text_primary
+        self.back_action.setIcon(get_icon("back", color=nav_color, size=18))
+        self.forward_action.setIcon(get_icon("forward", color=nav_color, size=18))
+        self.up_action.setIcon(get_icon("up", color=nav_color, size=18))
+        self.refresh_action.setIcon(get_icon("refresh", color=nav_color, size=18))
+        self.list_view_action.setIcon(get_icon("list_view", color=nav_color, size=18))
+        self.grid_view_action.setIcon(get_icon("grid_view", color=nav_color, size=18))
+        theme_icon = "sun" if tokens.is_dark else "moon"
+        theme_label = "Switch to Light Theme" if tokens.is_dark else "Switch to Dark Theme"
+        self.theme_toggle_action.setIcon(get_icon(theme_icon, color=nav_color, size=18))
+        self.theme_toggle_action.setText(theme_label)
+        self.theme_toggle_action.setToolTip(theme_label)
+        self.new_folder_action.setIcon(get_icon("new_folder", color=nav_color, size=16))
+        self.open_action.setIcon(get_icon("open", color=nav_color, size=16))
+        self.delete_action.setIcon(get_icon("delete", color=nav_color, size=16))
+
+    @Slot(object)
+    def apply_theme(self, tokens: object) -> None:
+        """Apply updated `ThemeTokens` across window actions and child widgets."""
+        if not isinstance(tokens, ThemeTokens):
+            return
+        self._tokens = tokens
+        self._apply_action_icons(tokens)
+        self.breadcrumbs.apply_theme(tokens)
+        self.sidebar.apply_theme(tokens)
+        self._table_model.apply_theme(tokens)
+        self.empty_state.apply_theme(tokens)
+        self.details_panel.apply_theme(tokens)
+        self.storage_view.apply_theme(tokens)
+        self._sync_window_backdrop()
+
+    def set_theme(self, theme_name: str, *, persist: bool = True) -> bool:
+        """Switch the active application theme cleanly and optionally persist it."""
+        target = normalize_theme_name(theme_name, default=self._tokens.name)
+        manager = self._theme_manager
+        if manager is None:
+            active_manager = get_active_theme_manager()
+            if active_manager is not None:
+                manager = active_manager
+                self._theme_manager = manager
+                manager.theme_changed.connect(self.apply_theme)
+
+        app = QApplication.instance()
+        if manager is None:
+            if target == self._tokens.name:
+                return False
+            manager = ThemeManager(initial_theme=self._tokens.name, parent=self)
+            self._theme_manager = manager
+            manager.theme_changed.connect(self.apply_theme)
+
+        changed = manager.set_theme(target)
+        if not changed and self._tokens.name == target:
+            return False
+
+        if isinstance(app, QApplication):
+            manager.apply_to_application(app)
+        if not changed:
+            self.apply_theme(manager.tokens())
+
+        if persist and self._db is not None:
+            try:
+                self._db.set_preference("theme", target)
+            except DatabaseError as exc:
+                self.show_notice(
+                    f"Theme switched to {target.title()} for this session, "
+                    f"but preference could not be saved ({exc})."
+                )
+        return True
+
+    def toggle_theme(self) -> bool:
+        """Toggle between Dark Liquid Glass and Light themes."""
+        target = "light" if self._tokens.is_dark else "dark"
+        return self.set_theme(target)
+
+    def _sync_window_backdrop(self) -> BackdropResult | None:
+        """Apply Windows native backdrop/titlebar attrs once a live native HWND exists."""
+        if self._closing_in_progress:
+            return None
+        try:
+            hwnd = int(self.internalWinId() or 0)
+        except (RuntimeError, TypeError, ValueError):
+            return None
+        if hwnd <= 0:
+            return None
+
+        signature = (
+            hwnd,
+            bool(self._tokens.is_dark),
+            DWMWCP_ROUND,
+            DWMSBT_MAINWINDOW,
+            self._tokens.titlebar_hex,
+            self._tokens.window_border_hex,
+            self._tokens.text_primary,
+        )
+        if signature == self._applied_backdrop_signature:
+            return self._last_backdrop_result
+
+        try:
+            result = apply_window_backdrop(
+                self,
+                dark_mode=self._tokens.is_dark,
+                round_corners=True,
+                corner_preference=DWMWCP_ROUND,
+                backdrop_type=DWMSBT_MAINWINDOW,
+                caption_hex=self._tokens.titlebar_hex,
+                border_hex=self._tokens.window_border_hex,
+                text_hex=self._tokens.text_primary,
+            )
+        except Exception:  # noqa: BLE001 - DWM errors must never disrupt UI or startup
+            result = BackdropResult(False, "unexpected_error", hwnd=hwnd)
+
+        self._last_backdrop_result = result
+        if result.reason != "invalid_window_handle":
+            self._applied_backdrop_signature = signature
+        return result
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._sync_window_backdrop()
+
+    def event(self, event: QEvent) -> bool:
+        handled = super().event(event)
+        if event.type() == QEvent.Type.WinIdChange:
+            self._applied_backdrop_signature = None
+            if not self._closing_in_progress:
+                try:
+                    if int(self.internalWinId() or 0) > 0:
+                        self._sync_window_backdrop()
+                except (RuntimeError, TypeError, ValueError):
+                    pass
+        return handled
 
     def _build_toolbar(self) -> None:
         toolbar = QToolBar("Navigation", self)
@@ -545,37 +407,19 @@ class MainWindow(QMainWindow):
         toolbar.setFloatable(False)
         toolbar.setIconSize(QSize(18, 18))
 
-        style = self.style()
-
-        self.back_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_ArrowBack),
-            "Back",
-            self,
-        )
+        self.back_action = QAction("Back", self)
         self.back_action.setShortcut(QKeySequence("Alt+Left"))
         self.back_action.setToolTip("Back (Alt+Left)")
 
-        self.forward_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_ArrowForward),
-            "Forward",
-            self,
-        )
+        self.forward_action = QAction("Forward", self)
         self.forward_action.setShortcut(QKeySequence("Alt+Right"))
         self.forward_action.setToolTip("Forward (Alt+Right)")
 
-        self.up_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_ArrowUp),
-            "Up",
-            self,
-        )
+        self.up_action = QAction("Up", self)
         self.up_action.setShortcut(QKeySequence("Alt+Up"))
         self.up_action.setToolTip("Up to parent folder (Alt+Up)")
 
-        self.refresh_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_BrowserReload),
-            "Refresh",
-            self,
-        )
+        self.refresh_action = QAction("Refresh", self)
         self.refresh_action.setShortcut(QKeySequence("F5"))
         self.refresh_action.setToolTip("Refresh (F5)")
 
@@ -592,19 +436,11 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
 
-        self.list_view_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView),
-            "List",
-            self,
-        )
+        self.list_view_action = QAction("List", self)
         self.list_view_action.setCheckable(True)
         self.list_view_action.setToolTip("List View")
 
-        self.grid_view_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_FileDialogListView),
-            "Grid",
-            self,
-        )
+        self.grid_view_action = QAction("Grid", self)
         self.grid_view_action.setCheckable(True)
         self.grid_view_action.setToolTip("Grid View")
 
@@ -612,6 +448,9 @@ class MainWindow(QMainWindow):
         view_group.setExclusive(True)
         view_group.addAction(self.list_view_action)
         view_group.addAction(self.grid_view_action)
+
+        self.theme_toggle_action = QAction("Switch to Light Theme", self)
+        self.theme_toggle_action.setToolTip("Switch to Light Theme")
 
         search_frame = QFrame(self)
         search_frame.setObjectName("SearchBarFrame")
@@ -643,6 +482,11 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
         toolbar.addAction(self.list_view_action)
         toolbar.addAction(self.grid_view_action)
+        toolbar.addAction(self.theme_toggle_action)
+        theme_button = toolbar.widgetForAction(self.theme_toggle_action)
+        if theme_button is not None:
+            theme_button.setObjectName("ThemeToggleButton")
+            theme_button.setCursor(Qt.CursorShape.PointingHandCursor)
         toolbar.addSeparator()
         toolbar.addWidget(search_frame)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
@@ -656,21 +500,11 @@ class MainWindow(QMainWindow):
         cmd_bar.setIconSize(QSize(16, 16))
         cmd_bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
 
-        style = self.style()
-
-        self.new_folder_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_FileDialogNewFolder),
-            "New Folder",
-            self,
-        )
+        self.new_folder_action = QAction("New Folder", self)
         self.new_folder_action.setShortcut(QKeySequence("Ctrl+Shift+N"))
         self.new_folder_action.setToolTip("Create new folder (Ctrl+Shift+N)")
 
-        self.open_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton),
-            "Open",
-            self,
-        )
+        self.open_action = QAction("Open", self)
         self.open_action.setToolTip("Open selected item (Enter)")
 
         self.cut_action = QAction("Cut", self)
@@ -689,11 +523,7 @@ class MainWindow(QMainWindow):
         self.rename_action.setShortcut(QKeySequence("F2"))
         self.rename_action.setToolTip("Rename (F2)")
 
-        self.delete_action = QAction(
-            style.standardIcon(QStyle.StandardPixmap.SP_TrashIcon),
-            "Delete",
-            self,
-        )
+        self.delete_action = QAction("Delete", self)
         self.delete_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Delete))
         self.delete_action.setToolTip("Move to Recycle Bin (Delete)")
 
@@ -743,6 +573,7 @@ class MainWindow(QMainWindow):
         self.sidebar.setMaximumWidth(340)
 
         center_pane = QWidget(self.splitter)
+        center_pane.setObjectName("MainCenterPane")
         center_layout = QVBoxLayout(center_pane)
         center_layout.setContentsMargins(0, 0, 0, 0)
         center_layout.setSpacing(0)
@@ -798,6 +629,7 @@ class MainWindow(QMainWindow):
         self._main_stack.setObjectName("MainContentStack")
 
         self._browser_page = QWidget(self._main_stack)
+        self._browser_page.setObjectName("MainBrowserPage")
         browser_layout = QVBoxLayout(self._browser_page)
         browser_layout.setContentsMargins(0, 0, 0, 0)
         browser_layout.setSpacing(0)
@@ -869,6 +701,7 @@ class MainWindow(QMainWindow):
 
         self.list_view_action.triggered.connect(lambda: self.set_view_mode("list"))
         self.grid_view_action.triggered.connect(lambda: self.set_view_mode("grid"))
+        self.theme_toggle_action.triggered.connect(self.toggle_theme)
 
         self.new_folder_action.triggered.connect(self.create_new_folder)
         self.open_action.triggered.connect(self.open_selected)
@@ -893,7 +726,7 @@ class MainWindow(QMainWindow):
         self.sidebar.location_selected.connect(self.navigate_to)
         self.sidebar.recent_files_requested.connect(self.show_recent_files)
         self.sidebar.storage_analysis_requested.connect(self.show_storage_analysis)
-        self.breadcrumbs.path_selected.connect(self.navigate_to)
+        self.breadcrumbs.path_selected.connect(self._on_breadcrumb_path_selected)
         self.file_view.entry_activated.connect(self._on_entry_activated)
         self.grid_view.entry_activated.connect(self._on_entry_activated)
         self.file_view.selection_changed_entries.connect(self._on_selection_changed)
@@ -947,8 +780,82 @@ class MainWindow(QMainWindow):
         """Return the currently configured file view widget."""
         return self.grid_view if self._view_mode == "grid" else self.file_view
 
+    def _stop_content_animations(self) -> None:
+        for widget in (
+            self.file_view,
+            self.grid_view,
+            self.empty_state,
+            self.storage_view,
+        ):
+            stop_widget_animations(widget, restore=True)
+
+    def _resolve_navigation_direction(
+        self,
+        target: Path | None,
+        requested: Literal["auto", "forward", "back"],
+    ) -> Literal["forward", "back"]:
+        if requested != "auto":
+            return requested
+        if (
+            target is not None
+            and self._location_mode == "directory"
+            and self._current_path is not None
+            and _is_strict_ancestor(target, self._current_path)
+        ):
+            return "back"
+        return "forward"
+
+    def _animate_content_entry(
+        self,
+        target_widget: QWidget | None,
+        *,
+        direction: Literal["forward", "back"],
+    ) -> None:
+        for widget in (
+            self.file_view,
+            self.grid_view,
+            self.empty_state,
+            self.storage_view,
+        ):
+            if widget is not target_widget:
+                stop_widget_animations(widget, restore=True)
+        self._last_transition_direction = direction
+        if target_widget is None:
+            return
+        offset = (14, 0) if direction == "forward" else (-14, 0)
+        animate_fade_slide(
+            target_widget,
+            start_opacity=0.3,
+            end_opacity=1.0,
+            start_offset=offset,
+            duration_ms=DURATION_FOLDER_NAV_MS,
+        )
+
+    def _on_breadcrumb_path_selected(self, target: Path) -> bool:
+        direction: Literal["forward", "back"] = (
+            "back"
+            if (
+                self._location_mode == "directory"
+                and self._current_path is not None
+                and _is_strict_ancestor(target, self._current_path)
+            )
+            else "forward"
+        )
+        return self.navigate_to(target, transition_direction=direction)
+
     def set_view_mode(self, mode: str, *, persist: bool = True) -> None:
         """Switch between 'list' and 'grid' views without reloading the directory."""
+        prev_mode = self._view_mode
+        prev_widget = self.view_stack.currentWidget()
+        prev_view = self.grid_view if prev_mode == "grid" else self.file_view
+        anchor_index = None
+        if (
+            prev_mode != (mode if mode in {"list", "grid"} else "list")
+            and self._location_mode != "storage"
+            and prev_view.verticalScrollBar().value() > 0
+        ):
+            anchor_index = prev_view.indexAt(QPoint(12, 12))
+
         normalized = mode if mode in {"list", "grid"} else "list"
         self._view_mode = normalized
         self.list_view_action.setChecked(normalized == "list")
@@ -958,8 +865,27 @@ class MainWindow(QMainWindow):
             self._ensure_full_row_selection()
 
         if self._location_mode != "storage":
+            if prev_mode != normalized:
+                stop_widget_animations(prev_widget, restore=True)
             self._sync_view_stack()
             self._scroll_selection_into_view()
+            selection_model = self.file_view.selectionModel()
+            has_selection = selection_model is not None and bool(selection_model.selectedIndexes())
+            if not has_selection and anchor_index is not None and anchor_index.isValid():
+                self.active_view().scrollTo(anchor_index, QAbstractItemView.ScrollHint.PositionAtTop)
+            incoming = self.view_stack.currentWidget()
+            if (
+                self._initialized
+                and prev_mode != normalized
+                and incoming is not None
+                and incoming is not prev_widget
+            ):
+                animate_opacity(
+                    incoming,
+                    start_opacity=0.25,
+                    end_opacity=1.0,
+                    duration_ms=DURATION_VIEW_SWITCH_MS,
+                )
 
         if persist and self._db is not None:
             try:
@@ -1063,7 +989,13 @@ class MainWindow(QMainWindow):
         self.notice_banner.setVisible(False)
         self.notice_label.clear()
 
-    def navigate_to(self, path: Path | str, *, record_history: bool = True) -> bool:
+    def navigate_to(
+        self,
+        path: Path | str,
+        *,
+        record_history: bool = True,
+        transition_direction: Literal["auto", "forward", "back"] = "auto",
+    ) -> bool:
         """Navigate to `path`, returning True on success or False on access/validation error."""
         raw_path = path if isinstance(path, Path) else Path(path)
         target = Path(os.path.abspath(str(raw_path)))
@@ -1088,6 +1020,10 @@ class MainWindow(QMainWindow):
             or self._current_path is None
             or _norm_path(self._current_path) != _norm_path(target)
         )
+        resolved_direction = self._resolve_navigation_direction(target, transition_direction)
+        if self._initialized and changed_directory:
+            self._stop_content_animations()
+
         self._location_mode = "directory"
         self._current_path = target
         self._main_stack.setCurrentWidget(self._browser_page)
@@ -1131,6 +1067,13 @@ class MainWindow(QMainWindow):
         self._update_nav_actions()
         self._sync_view_stack()
         self._refresh_selection_and_status()
+
+        if self._initialized and changed_directory:
+            self._navigation_generation += 1
+            self._animate_content_entry(
+                self.view_stack.currentWidget(),
+                direction=resolved_direction,
+            )
 
         if self._db is not None:
             try:
@@ -1248,13 +1191,20 @@ class MainWindow(QMainWindow):
         self._saved_dir_sort_column = sort_col if sort_col >= 0 else 0
         self._saved_dir_sort_order = header.sortIndicatorOrder()
 
-    def show_recent_files(self, *, record_history: bool = True) -> bool:
+    def show_recent_files(
+        self,
+        *,
+        record_history: bool = True,
+        transition_direction: Literal["auto", "forward", "back"] = "forward",
+    ) -> bool:
         """Switch the main pane to the virtual Recent Files view."""
         if self._location_mode == "directory":
             self._save_directory_sort_state()
 
         entries, accessed_times, error_msg = self._build_recent_entries()
         mode_changed = self._location_mode != "recent"
+        if self._initialized and mode_changed:
+            self._stop_content_animations()
         self._location_mode = "recent"
         self._current_path = None
         self._main_stack.setCurrentWidget(self._browser_page)
@@ -1291,15 +1241,32 @@ class MainWindow(QMainWindow):
         self._update_nav_actions()
         self._sync_view_stack()
         self._refresh_selection_and_status()
+        if self._initialized and mode_changed:
+            resolved_dir: Literal["forward", "back"] = (
+                "back" if transition_direction == "back" else "forward"
+            )
+            self._navigation_generation += 1
+            self._animate_content_entry(
+                self.view_stack.currentWidget(),
+                direction=resolved_dir,
+            )
         if error_msg is not None:
             self.statusBar().showMessage(error_msg, 5000)
         return True
 
-    def show_storage_analysis(self, *, record_history: bool = True) -> bool:
+    def show_storage_analysis(
+        self,
+        *,
+        record_history: bool = True,
+        transition_direction: Literal["auto", "forward", "back"] = "forward",
+    ) -> bool:
         """Switch the main content pane to the reusable Storage Analysis page."""
         if self._location_mode == "directory":
             self._save_directory_sort_state()
 
+        mode_changed = self._location_mode != "storage"
+        if self._initialized and mode_changed:
+            self._stop_content_animations()
         self._location_mode = "storage"
         self._current_path = None
         self._search_timer.stop()
@@ -1321,6 +1288,12 @@ class MainWindow(QMainWindow):
         )
         self.sidebar.highlight_storage_analysis()
         self._update_nav_actions()
+        if self._initialized and mode_changed:
+            resolved_dir: Literal["forward", "back"] = (
+                "back" if transition_direction == "back" else "forward"
+            )
+            self._navigation_generation += 1
+            self._animate_content_entry(self.storage_view, direction=resolved_dir)
         self.statusBar().showMessage(
             self.storage_view.status_message() or "Storage Analysis"
         )
@@ -1397,15 +1370,27 @@ class MainWindow(QMainWindow):
     def _activate_history_item(
         self,
         item: tuple[Literal["directory", "recent", "storage"], Path | None],
+        *,
+        transition_direction: Literal["auto", "forward", "back"] = "auto",
     ) -> bool:
         mode, target = item
         if mode == "recent":
-            return self.show_recent_files(record_history=False)
+            return self.show_recent_files(
+                record_history=False,
+                transition_direction=transition_direction,
+            )
         if mode == "storage":
-            return self.show_storage_analysis(record_history=False)
+            return self.show_storage_analysis(
+                record_history=False,
+                transition_direction=transition_direction,
+            )
         if target is None:
             return False
-        return self.navigate_to(target, record_history=False)
+        return self.navigate_to(
+            target,
+            record_history=False,
+            transition_direction=transition_direction,
+        )
 
     def go_back(self) -> bool:
         """Navigate back in folder history."""
@@ -1413,7 +1398,10 @@ class MainWindow(QMainWindow):
             return False
         previous_index = self._history_index
         self._history_index -= 1
-        if self._activate_history_item(self._history[self._history_index]):
+        if self._activate_history_item(
+            self._history[self._history_index],
+            transition_direction="back",
+        ):
             return True
         self._history_index = previous_index
         self._update_nav_actions()
@@ -1425,7 +1413,10 @@ class MainWindow(QMainWindow):
             return False
         previous_index = self._history_index
         self._history_index += 1
-        if self._activate_history_item(self._history[self._history_index]):
+        if self._activate_history_item(
+            self._history[self._history_index],
+            transition_direction="forward",
+        ):
             return True
         self._history_index = previous_index
         self._update_nav_actions()
@@ -1438,7 +1429,7 @@ class MainWindow(QMainWindow):
         parent = self._current_path.parent
         if _norm_path(parent) == _norm_path(self._current_path):
             return False
-        return self.navigate_to(parent)
+        return self.navigate_to(parent, transition_direction="back")
 
     def refresh(self) -> None:
         """Reload the active directory, recent files, or drive storage overview cleanly."""
@@ -1611,6 +1602,9 @@ class MainWindow(QMainWindow):
                 return
 
             self.actions_controller.mark_shutting_down()
+            self._stop_content_animations()
+            stop_widget_animations(self.breadcrumbs.trail_container(), restore=True)
+            self.details_panel.stop_animations()
             super().closeEvent(event)
         finally:
             self._closing_in_progress = False

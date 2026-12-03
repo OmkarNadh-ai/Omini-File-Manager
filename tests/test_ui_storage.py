@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import gc
 import os
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtCore import QEvent, QEventLoop, QSize, QTimer, Qt
 from PySide6.QtWidgets import QApplication
 
 from omnifile.core.models import (
@@ -26,7 +28,11 @@ from omnifile.ui.storage_charts import (
     FolderSizeBarChart,
     StorageUsageBar,
 )
-from omnifile.ui.storage_worker import StorageScanLoader, active_storage_scan_count
+from omnifile.ui.storage_worker import (
+    _IN_FLIGHT_SCANS,
+    StorageScanLoader,
+    active_storage_scan_count,
+)
 
 
 @pytest.fixture(scope="module")
@@ -419,3 +425,144 @@ def test_storage_charts_empty_zero_normal_small_and_long_label_rendering(
     folder_chart.repaint()
     assert not folder_chart.grab().isNull()
     folder_chart.close()
+
+
+def test_storage_worker_teardown_concurrent_deferred_delete_regression(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    """Bounded QApplication.exec + QTimer trials verify storage worker teardown never deadlocks."""
+    child_code = r'''
+import os
+import tempfile
+from pathlib import Path
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer
+from PySide6.QtWidgets import QApplication, QFrame, QLabel
+
+from omnifile.core.models import StorageAnalysisResult
+from omnifile.ui.storage_worker import (
+    _IN_FLIGHT_SCANS,
+    StorageScanLoader,
+    active_storage_scan_count,
+)
+
+app = QApplication([])
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    (root / "sample.bin").write_bytes(b"abc")
+
+    def _fast_scan(path: Path, *, request_id: int, cancel_event, **_kw):
+        return StorageAnalysisResult(
+            request_id=request_id,
+            root=path,
+            total_bytes=3,
+            total_files=1,
+            cancelled=cancel_event.is_set(),
+        )
+
+    loader = StorageScanLoader(scanner_fn=_fast_scan)
+    step = 0
+    delivered = []
+    loader.scan_finished.connect(lambda res: delivered.append(res.request_id))
+
+    def _finish() -> None:
+        assert loader.shutdown(timeout_ms=2000) is True
+        loader.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QTimer.singleShot(50, app.quit)
+
+    def _tick() -> None:
+        global step
+        if step >= 60:
+            timer.stop()
+            QTimer.singleShot(30, _finish)
+            return
+        # Mix worker superseding/cancellation with GUI QFrame/QLabel DeferredDelete churn
+        loader.request_scan(root)
+        if step % 3 == 0:
+            loader.cancel()
+        temp_frame = QFrame()
+        QLabel("crumb", temp_frame).deleteLater()
+        temp_frame.deleteLater()
+        step += 1
+
+    timer = QTimer()
+    timer.timeout.connect(_tick)
+    timer.start(2)
+    QTimer.singleShot(10000, lambda: (setattr(app, "_timed_out", True), app.quit()))
+    app.exec()
+    assert getattr(app, "_timed_out", False) is False
+
+QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+app.processEvents()
+assert active_storage_scan_count() == 0
+assert _IN_FLIGHT_SCANS == {}
+print("STORAGE_TRIAL_OK")
+'''
+
+    for trial in range(6):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=12.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+            pytest.fail(f"Storage worker deadlock/timeout reproduced on trial {trial + 1}/6")
+        assert proc.returncode == 0, f"Trial {trial + 1} failed ({proc.returncode}): {stderr}"
+        assert "STORAGE_TRIAL_OK" in stdout
+
+    # Verify in-process QTimer + QEventLoop worker termination & _IN_FLIGHT_SCANS drain
+    target = tmp_path / "ScanDir"
+    target.mkdir()
+    (target / "f.txt").write_text("data", encoding="utf-8")
+
+    loader = StorageScanLoader(scanner_fn=analyze_folder)
+    seen: list[StorageAnalysisResult] = []
+    loader.scan_finished.connect(seen.append)
+    req_id = loader.request_scan(target)
+    worker_ref = loader._active_worker  # noqa: SLF001
+    thread_ref = loader._active_thread  # noqa: SLF001
+    assert worker_ref is not None and thread_ref is not None
+    events: list[str] = []
+    worker_ref.destroyed.connect(lambda: events.append("worker_destroyed"))
+    thread_ref.destroyed.connect(lambda: events.append("thread_destroyed"))
+
+    loop = QEventLoop()
+    watchdog = QTimer()
+    watchdog.setSingleShot(True)
+    watchdog.timeout.connect(loop.quit)
+    watchdog.start(4000)
+
+    def _wait_drain() -> None:
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        if (
+            seen
+            and active_storage_scan_count() == 0
+            and "worker_destroyed" in events
+            and "thread_destroyed" in events
+        ):
+            loop.quit()
+            return
+        QTimer.singleShot(15, _wait_drain)
+
+    QTimer.singleShot(15, _wait_drain)
+    loop.exec()
+    assert watchdog.isActive() is True
+    watchdog.stop()
+
+    assert [r.request_id for r in seen] == [req_id]
+    assert loader.shutdown() is True
+    del worker_ref, thread_ref
+    loader.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    assert active_storage_scan_count() == 0
+    assert _IN_FLIGHT_SCANS == {}

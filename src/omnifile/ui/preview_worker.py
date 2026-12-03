@@ -57,18 +57,22 @@ class _ThreadReaper(QObject):
         if isinstance(sender, QThread):
             sender.quit()
             if sender.wait(3000):
-                _IN_FLIGHT_RUNS.pop(id(sender), None)
-                sender.deleteLater()
+                entry = _IN_FLIGHT_RUNS.pop(id(sender), None)
+                if entry is not None:
+                    _, worker = entry
+                    worker.deleteLater()
+                    sender.deleteLater()
             else:
                 QTimer.singleShot(50, self.reap_finished_threads)
             return
 
         still_running = False
-        for tid, (thread, _worker) in list(_IN_FLIGHT_RUNS.items()):
+        for tid, (thread, worker) in list(_IN_FLIGHT_RUNS.items()):
             if not thread.isRunning():
                 thread.quit()
                 if thread.wait(3000):
                     _IN_FLIGHT_RUNS.pop(tid, None)
+                    worker.deleteLater()
                     thread.deleteLater()
                 else:
                     still_running = True
@@ -520,6 +524,24 @@ class _PreviewWorker(QObject):
             self.finished.emit(result)
 
 
+class _PreviewThread(QThread):
+    """Unparented QThread running `_PreviewWorker.run` without a background Qt event loop.
+
+    Keeping `_PreviewWorker` on the GUI thread ensures C++/Shiboken QObject destruction
+    runs only on the GUI thread after `thread.wait()`, avoiding GIL vs QBasicMutex inversion.
+    """
+
+    def __init__(self, worker: _PreviewWorker) -> None:
+        super().__init__()
+        self._worker: _PreviewWorker | None = worker
+
+    def run(self) -> None:
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            worker.run()
+
+
 class PreviewLoader(QObject):
     """Coordinates debounced/latest-wins async preview loading on a single managed QThread."""
 
@@ -628,8 +650,8 @@ class PreviewLoader(QObject):
         self._pending_request = None
 
         cancel_event = threading.Event()
-        # Unparented QThread prevents parent teardown from destroying a running thread.
-        thread = QThread()
+        # Keep worker affinity on the GUI thread so QObject teardown never runs inside a
+        # background thread event loop while holding Qt internal locks against the GIL.
         worker = _PreviewWorker(
             self._loader_fn,
             req_id,
@@ -638,7 +660,7 @@ class PreviewLoader(QObject):
             max_size,
             cancel_event,
         )
-        worker.moveToThread(thread)
+        thread = _PreviewThread(worker)
 
         self._active_thread = thread
         self._active_worker = worker
@@ -647,21 +669,13 @@ class PreviewLoader(QObject):
         reaper = _get_thread_reaper()
         _IN_FLIGHT_RUNS[id(thread)] = (thread, worker)
         worker.finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
-        # Schedule worker deletion on its owning worker thread while its event loop is running.
-        worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(thread.quit)
-        # Global reaper cleans up (thread, worker) even if PreviewLoader was already destroyed.
+        # Global reaper cleans up (thread, worker) safely on the GUI thread after thread.wait().
         thread.finished.connect(reaper.reap_finished_threads, Qt.ConnectionType.QueuedConnection)
         thread.finished.connect(self._on_thread_finished, Qt.ConnectionType.QueuedConnection)
-        thread.started.connect(worker.run)
         thread.start()
 
     @Slot(object)
     def _on_worker_finished(self, result: object) -> None:
-        thread = self._active_thread
-        if thread is not None:
-            thread.quit()
-
         if (
             not self._shutting_down
             and isinstance(result, PreviewResult)
@@ -677,8 +691,11 @@ class PreviewLoader(QObject):
             # Ensure global reaper drains before clearing loader state if needed.
             if not thread.wait(3000):
                 return
-            _IN_FLIGHT_RUNS.pop(id(thread), None)
-            thread.deleteLater()
+            entry = _IN_FLIGHT_RUNS.pop(id(thread), None)
+            if entry is not None:
+                _, worker = entry
+                worker.deleteLater()
+                thread.deleteLater()
 
         self._active_thread = None
         self._active_worker = None

@@ -20,36 +20,19 @@ from omnifile.core.models import (
     StorageAnalysisResult,
     StorageCategoryStat,
 )
-
-_CATEGORY_COLORS: dict[str, str] = {
-    "Documents": "#2563eb",
-    "Images": "#0891b2",
-    "Videos": "#7c3aed",
-    "Audio": "#db2777",
-    "Archives": "#d97706",
-    "Code & Config": "#059669",
-    "Applications & System": "#475569",
-    "Databases": "#4f46e5",
-    "Other / Unknown": "#94a3b8",
-}
-
-_FALLBACK_PALETTE: tuple[str, ...] = (
-    "#2563eb",
-    "#0891b2",
-    "#7c3aed",
-    "#059669",
-    "#d97706",
-    "#db2777",
-    "#4f46e5",
-    "#64748b",
-)
+from omnifile.ui.theme import ThemeTokens, get_active_tokens, parse_color
 
 
-def _category_color(category: str, index: int = 0) -> QColor:
-    hex_color = _CATEGORY_COLORS.get(
-        category, _FALLBACK_PALETTE[index % len(_FALLBACK_PALETTE)]
-    )
-    return QColor(hex_color)
+def _category_color(
+    category: str,
+    index: int = 0,
+    tokens: ThemeTokens | None = None,
+) -> QColor:
+    active = tokens if tokens is not None else get_active_tokens()
+    palette = active.fallback_palette
+    fallback_hex = palette[index % len(palette)] if palette else active.accent
+    hex_color = active.category_color_map().get(category, fallback_hex)
+    return parse_color(hex_color)
 
 
 class StorageUsageBar(QWidget):
@@ -62,11 +45,17 @@ class StorageUsageBar(QWidget):
         self.setMinimumHeight(14)
         self.setMaximumHeight(18)
 
+        self._tokens: ThemeTokens = get_active_tokens()
         self._usage_percent: float = 0.0
         self._is_accessible: bool = True
         self._has_capacity: bool = False
         self.setAccessibleName("Drive capacity bar")
         self.setAccessibleDescription("No capacity information available")
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Update chart palette tokens and repaint."""
+        self._tokens = tokens
+        self.update()
 
     def sizeHint(self) -> QSize:
         return QSize(180, 14)
@@ -140,6 +129,7 @@ class StorageUsageBar(QWidget):
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        t = self._tokens
 
         bar_rect = QRectF(1.0, 1.0, float(w - 2), float(h - 2))
         radius = min(5.0, bar_rect.height() / 2.0)
@@ -148,23 +138,23 @@ class StorageUsageBar(QWidget):
         track_path.addRoundedRect(bar_rect, radius, radius)
 
         if not self._is_accessible:
-            painter.fillPath(track_path, QBrush(QColor("#f1f5f9")))
-            painter.setPen(QPen(QColor("#cbd5e1"), 1.0))
+            painter.fillPath(track_path, QBrush(parse_color(t.chart_track_unavailable)))
+            painter.setPen(QPen(parse_color(t.chart_border_unavailable), 1.0))
             painter.drawPath(track_path)
             return
 
-        painter.fillPath(track_path, QBrush(QColor("#e2e8f0")))
+        painter.fillPath(track_path, QBrush(parse_color(t.chart_track)))
         painter.setClipPath(track_path)
 
         if self._has_capacity and self._usage_percent > 0.0:
             fill_w = max(4.0, (bar_rect.width() * self._usage_percent) / 100.0)
             fill_w = min(fill_w, bar_rect.width())
             if self._usage_percent >= 92.0:
-                fill_color = QColor("#dc2626")
+                fill_color = parse_color(t.chart_bar_critical)
             elif self._usage_percent >= 80.0:
-                fill_color = QColor("#d97706")
+                fill_color = parse_color(t.chart_bar_warning)
             else:
-                fill_color = QColor("#2563eb")
+                fill_color = parse_color(t.chart_bar_normal)
             painter.fillRect(
                 QRectF(bar_rect.left(), bar_rect.top(), fill_w, bar_rect.height()),
                 fill_color,
@@ -179,7 +169,13 @@ class _CategoryBarCanvas(QWidget):
         self.setMinimumHeight(20)
         self.setMaximumHeight(24)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._tokens: ThemeTokens = get_active_tokens()
         self._segments: list[tuple[str, float, QColor]] = []
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Update track color tokens and repaint."""
+        self._tokens = tokens
+        self.update()
 
     def sizeHint(self) -> QSize:
         return QSize(260, 22)
@@ -202,7 +198,7 @@ class _CategoryBarCanvas(QWidget):
         clip = QPainterPath()
         clip.addRoundedRect(rect, radius, radius)
 
-        painter.fillPath(clip, QBrush(QColor("#e2e8f0")))
+        painter.fillPath(clip, QBrush(parse_color(self._tokens.chart_track)))
         if not self._segments:
             return
 
@@ -235,6 +231,7 @@ class CategoryDistributionWidget(QWidget):
         self.setMinimumWidth(140)
         self.setAccessibleName("File type distribution chart")
 
+        self._tokens: ThemeTokens = get_active_tokens()
         self._categories: list[StorageCategoryStat] = []
         self._total_bytes: int = 0
         self._legend_rows: list[QWidget] = []
@@ -259,6 +256,13 @@ class CategoryDistributionWidget(QWidget):
         layout.addWidget(self._legend_container)
 
         self.clear()
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Update chart palette tokens and re-render category bars and swatches."""
+        self._tokens = tokens
+        self._bar_canvas.apply_theme(tokens)
+        if self._categories:
+            self.set_categories(self._categories, self._total_bytes)
 
     def clear(self) -> None:
         """Reset chart and legend to empty state."""
@@ -302,7 +306,7 @@ class CategoryDistributionWidget(QWidget):
         accessible_parts: list[str] = []
 
         for idx, stat_item in enumerate(self._categories):
-            color = _category_color(stat_item.category, idx)
+            color = _category_color(stat_item.category, idx, self._tokens)
             numerator = float(stat_item.total_bytes if use_byte_weights else max(0, stat_item.file_count))
             ratio = (numerator / denominator) if denominator > 0 else 0.0
             if ratio > 0.0:
@@ -408,6 +412,7 @@ class FolderSizeBarChart(QWidget):
     def __init__(self, parent: QWidget | None = None, *, max_bars: int = 8) -> None:
         super().__init__(parent)
         self.setObjectName("FolderSizeBarChart")
+        self._tokens: ThemeTokens = get_active_tokens()
         self._max_bars = max(1, max_bars)
         self._folders: list[RankedStorageItem] = []
         self._total_bytes: int = 0
@@ -415,6 +420,11 @@ class FolderSizeBarChart(QWidget):
         self.setMinimumSize(140, 80)
         self.setAccessibleName("Folder size comparison chart")
         self.clear()
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Update chart typography and bar palette tokens and repaint."""
+        self._tokens = tokens
+        self.update()
 
     def sizeHint(self) -> QSize:
         rows = max(2, len(self._folders))
@@ -461,9 +471,10 @@ class FolderSizeBarChart(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         fm = QFontMetrics(self.font())
+        t = self._tokens
 
         if not self._folders:
-            painter.setPen(QColor("#64748b"))
+            painter.setPen(parse_color(t.chart_empty))
             empty_msg = fm.elidedText(
                 "No subfolder size breakdown available.",
                 Qt.TextElideMode.ElideRight,
@@ -484,6 +495,10 @@ class FolderSizeBarChart(QWidget):
 
         ref_max = max((f.size_bytes for f in self._folders), default=0)
         denom = max(1, self._total_bytes, ref_max)
+        label_pen = parse_color(t.chart_label)
+        value_pen = parse_color(t.chart_value)
+        track_brush = QBrush(parse_color(t.chart_track))
+        bar_palette = t.fallback_palette
 
         y = pad_y
         for idx, item in enumerate(self._folders):
@@ -491,7 +506,7 @@ class FolderSizeBarChart(QWidget):
                 break
             row_rect = QRectF(pad_x, y, label_w, row_h)
             elided_name = fm.elidedText(item.name, Qt.TextElideMode.ElideRight, int(label_w))
-            painter.setPen(QColor("#1e293b"))
+            painter.setPen(label_pen)
             painter.drawText(row_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_name)
 
             track_h = min(12.0, row_h - 6.0)
@@ -499,15 +514,15 @@ class FolderSizeBarChart(QWidget):
             track_rect = QRectF(bar_x, track_y, bar_w, track_h)
             track_path = QPainterPath()
             track_path.addRoundedRect(track_rect, 4.0, 4.0)
-            painter.fillPath(track_path, QBrush(QColor("#e2e8f0")))
+            painter.fillPath(track_path, track_brush)
 
             if item.size_bytes > 0:
                 ratio = min(1.0, item.size_bytes / denom)
                 fill_w = min(bar_w, max(3.0, bar_w * ratio))
                 painter.save()
                 painter.setClipPath(track_path)
-                fill_color = QColor(_FALLBACK_PALETTE[idx % len(_FALLBACK_PALETTE)])
-                painter.fillRect(QRectF(bar_x, track_y, fill_w, track_h), fill_color)
+                bar_hex = bar_palette[idx % len(bar_palette)] if bar_palette else t.accent
+                painter.fillRect(QRectF(bar_x, track_y, fill_w, track_h), parse_color(bar_hex))
                 painter.restore()
 
             if show_size_col:
@@ -517,7 +532,7 @@ class FolderSizeBarChart(QWidget):
                     Qt.TextElideMode.ElideRight,
                     int(size_w),
                 )
-                painter.setPen(QColor("#475569"))
+                painter.setPen(value_pen)
                 painter.drawText(
                     QRectF(bar_x + bar_w + gap, y, size_w, row_h),
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,

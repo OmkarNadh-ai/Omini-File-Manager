@@ -34,18 +34,22 @@ class _StorageThreadReaper(QObject):
         if isinstance(sender, QThread):
             sender.quit()
             if sender.wait(3000):
-                _IN_FLIGHT_SCANS.pop(id(sender), None)
-                sender.deleteLater()
+                entry = _IN_FLIGHT_SCANS.pop(id(sender), None)
+                if entry is not None:
+                    _, worker = entry
+                    worker.deleteLater()
+                    sender.deleteLater()
             else:
                 QTimer.singleShot(50, self.reap_finished_threads)
             return
 
         still_running = False
-        for tid, (thread, _worker) in list(_IN_FLIGHT_SCANS.items()):
+        for tid, (thread, worker) in list(_IN_FLIGHT_SCANS.items()):
             if not thread.isRunning():
                 thread.quit()
                 if thread.wait(3000):
                     _IN_FLIGHT_SCANS.pop(tid, None)
+                    worker.deleteLater()
                     thread.deleteLater()
                 else:
                     still_running = True
@@ -139,6 +143,24 @@ class _StorageScanWorker(QObject):
             )
         finally:
             self.finished.emit(result)
+
+
+class _StorageScanThread(QThread):
+    """Unparented QThread executing `_StorageScanWorker.run` without a worker event loop.
+
+    Keeping worker QObject affinity on the GUI thread guarantees destruction runs only on
+    the GUI thread after `thread.wait()`, preventing GIL vs Qt mutex lock inversion.
+    """
+
+    def __init__(self, worker: _StorageScanWorker) -> None:
+        super().__init__()
+        self._worker: _StorageScanWorker | None = worker
+
+    def run(self) -> None:
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            worker.run()
 
 
 class StorageScanLoader(QObject):
@@ -296,8 +318,8 @@ class StorageScanLoader(QObject):
         self._pending_scan = None
 
         cancel_event = threading.Event()
-        # Unparented QThread prevents parent teardown from destroying an active thread.
-        thread = QThread()
+        # Keep worker affinity on the GUI thread so QObject teardown never runs inside a
+        # background thread event loop while holding Qt internal locks against the GIL.
         worker = _StorageScanWorker(
             self._scanner_fn,
             req_id,
@@ -308,7 +330,7 @@ class StorageScanLoader(QObject):
             progress_interval_s,
             chunk_size,
         )
-        worker.moveToThread(thread)
+        thread = _StorageScanThread(worker)
 
         self._active_thread = thread
         self._active_worker = worker
@@ -319,11 +341,8 @@ class StorageScanLoader(QObject):
         _IN_FLIGHT_SCANS[id(thread)] = (thread, worker)
         worker.progress.connect(self._on_worker_progress, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(thread.quit)
         thread.finished.connect(reaper.reap_finished_threads, Qt.ConnectionType.QueuedConnection)
         thread.finished.connect(self._on_thread_finished, Qt.ConnectionType.QueuedConnection)
-        thread.started.connect(worker.run)
         thread.start()
 
     @Slot(object)
@@ -338,10 +357,6 @@ class StorageScanLoader(QObject):
 
     @Slot(object)
     def _on_worker_finished(self, result: object) -> None:
-        thread = self._active_thread
-        if thread is not None:
-            thread.quit()
-
         if self._shutting_down or not isinstance(result, StorageAnalysisResult):
             return
 
@@ -366,8 +381,11 @@ class StorageScanLoader(QObject):
         if thread is not None and id(thread) in _IN_FLIGHT_SCANS:
             if not thread.wait(3000):
                 return
-            _IN_FLIGHT_SCANS.pop(id(thread), None)
-            thread.deleteLater()
+            entry = _IN_FLIGHT_SCANS.pop(id(thread), None)
+            if entry is not None:
+                _, worker = entry
+                worker.deleteLater()
+                thread.deleteLater()
 
         self._active_thread = None
         self._active_worker = None

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent, QSize, QTimer, Qt
+from PySide6.QtCore import QEvent, QEventLoop, QSize, QTimer, Qt
 from PySide6.QtGui import QColor, QImage, QPageSize, QPainter, QPdfWriter
 from PySide6.QtWidgets import QApplication
 
@@ -676,3 +678,166 @@ def test_loader_destruction_after_shutdown_timeout_drains_worker_and_thread_clea
         qapp.processEvents()
     assert retry_loader.shutdown(timeout_ms=500) is True
     assert preview_worker.active_preview_run_count() == 0
+
+
+def test_worker_teardown_concurrent_deferred_delete_deadlock_regression(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    """Repeated QApplication.exec + QTimer trials verify worker teardown cannot deadlock GUI DeferredDelete."""
+    child_code = r'''
+import os
+import tempfile
+from pathlib import Path
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+from PySide6.QtCore import QCoreApplication, QEvent, QItemSelectionModel, QTimer
+from PySide6.QtWidgets import QApplication
+
+from omnifile.ui import preview_worker
+from omnifile.ui.main_window import MainWindow
+
+app = QApplication([])
+with tempfile.TemporaryDirectory() as td:
+    base = Path(td)
+    fa = base / "FolderA"
+    fb = base / "FolderB"
+    fa.mkdir()
+    fb.mkdir()
+    (fa / "alpha.txt").write_text("Alpha stale check", encoding="utf-8")
+    (fb / "beta.txt").write_text("Beta latest preview", encoding="utf-8")
+
+    win = MainWindow(
+        initial_dir=fa,
+        locations_provider=lambda: [],
+        drives_provider=lambda: [],
+        search_debounce_ms=0,
+        confirm_shutdown_fn=lambda _p: True,
+    )
+    win.show()
+
+    step = 0
+    settled_checks = 0
+
+    def _finish_when_settled() -> None:
+        global settled_checks
+        settled_checks += 1
+        pw = win.details_panel.preview_widget
+        if (pw.is_busy() or pw.current_state() != "text") and settled_checks < 100:
+            QTimer.singleShot(20, _finish_when_settled)
+            return
+        assert win.current_path == fb
+        assert pw.current_state() == "text"
+        assert "Beta latest preview" in pw._text_edit.toPlainText()
+        assert win.close() is True
+        win.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QTimer.singleShot(50, app.quit)
+
+    def _tick() -> None:
+        global step
+        if step >= 80:
+            timer.stop()
+            # End on FolderB so beta.txt must be the final non-stale preview.
+            win.navigate_to(fb)
+            sm = win.file_view.selectionModel()
+            assert sm is not None
+            sm.select(
+                win._proxy_model.index(0, 0),
+                QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+            )
+            QTimer.singleShot(20, _finish_when_settled)
+            return
+        win.navigate_to(fb if step % 2 == 0 else fa)
+        sm = win.file_view.selectionModel()
+        if sm is not None:
+            sm.select(
+                win._proxy_model.index(0, 0),
+                QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+            )
+            if step % 5 == 0:
+                sm.clearSelection()
+        step += 1
+
+    timer = QTimer()
+    timer.timeout.connect(_tick)
+    timer.start(2)
+    QTimer.singleShot(10000, lambda: (setattr(app, "_timed_out", True), app.quit()))
+    app.exec()
+    assert getattr(app, "_timed_out", False) is False
+
+QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+app.processEvents()
+assert preview_worker.active_preview_run_count() == 0
+assert preview_worker._IN_FLIGHT_RUNS == {}
+print("PREVIEW_TRIAL_OK")
+'''
+
+    for trial in range(6):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=12.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+            pytest.fail(f"Preview worker deadlock/timeout reproduced on trial {trial + 1}/6")
+        assert proc.returncode == 0, f"Trial {trial + 1} failed ({proc.returncode}): {stderr}"
+        assert "PREVIEW_TRIAL_OK" in stdout
+
+    # Also verify in-process QEventLoop + QTimer cancellation/stale-suppression + thread drain
+    slow = tmp_path / "slow_inproc.txt"
+    fast = tmp_path / "fast_inproc.txt"
+    slow.write_text("slow body", encoding="utf-8")
+    fast.write_text("fast body", encoding="utf-8")
+
+    started = threading.Event()
+    release = threading.Event()
+    real_load = preview_worker.load_preview_sync
+
+    def _gated(path: Path, *, request_id: int, page_index: int, max_size: QSize, cancel_event: threading.Event):
+        if path == slow:
+            started.set()
+            release.wait(timeout=2.0)
+            return PreviewResult(request_id=request_id, path=path, kind=PreviewKind.TEXT, message=None)
+        return real_load(path, request_id=request_id, page_index=page_index, max_size=max_size, cancel_event=cancel_event)
+
+    loader = PreviewLoader(loader_fn=_gated)
+    widget = PreviewWidget(loader=loader)
+    widget.show()
+    qapp.processEvents()
+
+    widget.request_preview(slow)
+    assert started.wait(timeout=2.0) is True
+    widget.request_preview(fast)
+    release.set()
+
+    loop = QEventLoop()
+    watchdog = QTimer()
+    watchdog.setSingleShot(True)
+    watchdog.timeout.connect(loop.quit)
+    watchdog.start(4000)
+
+    def _poll_done() -> None:
+        if not widget.is_busy() and preview_worker.active_preview_run_count() == 0:
+            loop.quit()
+            return
+        QTimer.singleShot(15, _poll_done)
+
+    QTimer.singleShot(15, _poll_done)
+    loop.exec()
+    assert watchdog.isActive() is True
+    watchdog.stop()
+
+    assert widget.current_state() == "text"
+    assert widget._text_edit.toPlainText() == "fast body"  # noqa: SLF001
+    assert widget.close() is True
+    widget.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    assert preview_worker.active_preview_run_count() == 0
+    assert preview_worker._IN_FLIGHT_RUNS == {}  # noqa: SLF001

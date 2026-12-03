@@ -59,6 +59,7 @@ def _build_workspace(base: Path) -> tuple[Path, Path, list[LocationEntry], list[
 def test_list_and_grid_views_activation_and_selection_sync(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(os, "startfile", lambda _p: None, raising=False)
     docs, reports, locations, drives = _build_workspace(tmp_path)
     db = DatabaseManager(tmp_path / "state" / "omnifile.db")
 

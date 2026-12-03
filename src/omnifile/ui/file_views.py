@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QItemSelectionModel, QModelIndex, QSize, Qt, Signal
+from PySide6.QtCore import QItemSelectionModel, QModelIndex, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -45,6 +45,7 @@ class FileListView(QTableView):
 
     entry_activated = Signal(object)
     selection_changed_entries = Signal(list)
+    context_menu_requested = Signal(object, bool)
 
     def __init__(
         self,
@@ -71,6 +72,8 @@ class FileListView(QTableView):
         self.setIconSize(QSize(20, 20))
         self.setSortingEnabled(True)
         self.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._on_context_menu_requested)
 
         vertical_header = self.verticalHeader()
         vertical_header.setVisible(False)
@@ -103,6 +106,19 @@ class FileListView(QTableView):
     def _on_selection_changed(self) -> None:
         self.selection_changed_entries.emit(self.selected_entries())
 
+    def _on_context_menu_requested(self, pos: QPoint) -> None:
+        index = self.indexAt(pos)
+        has_item = index.isValid()
+        if has_item:
+            sel_model = self.selectionModel()
+            if sel_model is not None and not sel_model.isSelected(index):
+                sel_model.select(
+                    index,
+                    QItemSelectionModel.SelectionFlag.ClearAndSelect
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
+        self.context_menu_requested.emit(self.viewport().mapToGlobal(pos), has_item)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             selected = self.selected_entries()
@@ -116,6 +132,7 @@ class FileGridView(QListView):
     """QListView-based icon grid view sharing the active FileSortProxyModel."""
 
     entry_activated = Signal(object)
+    context_menu_requested = Signal(object, bool)
 
     def __init__(
         self,
@@ -143,8 +160,10 @@ class FileGridView(QListView):
         self.setUniformItemSizes(True)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
         self.doubleClicked.connect(self._on_double_clicked)
+        self.customContextMenuRequested.connect(self._on_context_menu_requested)
 
     def selected_entries(self) -> list[FileEntry]:
         """Return the currently selected FileEntry items in display order."""
@@ -154,6 +173,18 @@ class FileGridView(QListView):
         entry = self._proxy_model.entry_at_proxy_index(index)
         if entry is not None:
             self.entry_activated.emit(entry)
+
+    def _on_context_menu_requested(self, pos: QPoint) -> None:
+        index = self.indexAt(pos)
+        has_item = index.isValid()
+        if has_item:
+            sel_model = self.selectionModel()
+            if sel_model is not None and not sel_model.isSelected(index):
+                sel_model.select(
+                    index,
+                    QItemSelectionModel.SelectionFlag.ClearAndSelect,
+                )
+        self.context_menu_requested.emit(self.viewport().mapToGlobal(pos), has_item)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -168,10 +199,15 @@ class EmptyStateWidget(QWidget):
     """Centered empty-folder or no-search-results placeholder."""
 
     clear_search_requested = Signal()
+    context_menu_requested = Signal(object, bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("EmptyStateWidget")
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(
+            lambda pos: self.context_menu_requested.emit(self.mapToGlobal(pos), False)
+        )
 
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)

@@ -6,8 +6,18 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QKeyEvent, QKeySequence
+from PySide6.QtCore import (
+    QEvent,
+    QItemSelectionModel,
+    QObject,
+    QPoint,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -15,6 +25,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -32,8 +43,10 @@ from omnifile.core.formatting import format_size
 from omnifile.core.locations import discover_drives, get_standard_locations
 from omnifile.core.models import DriveInfo, FileEntry, LocationEntry
 from omnifile.storage.database import DatabaseError, DatabaseManager
+from omnifile.ui import dialogs
 from omnifile.ui.breadcrumbs import BreadcrumbBar
 from omnifile.ui.details_panel import DetailsPanel
+from omnifile.ui.file_actions import FileActionController
 from omnifile.ui.file_model import FileSortProxyModel, FileTableModel
 from omnifile.ui.file_views import EmptyStateWidget, FileGridView, FileListView
 from omnifile.ui.sidebar import SidebarWidget
@@ -42,27 +55,41 @@ _WINDOW_STYLESHEET = """
 QMainWindow {
     background-color: #f8fafc;
 }
-QToolBar#NavigationToolBar {
+QToolBar#NavigationToolBar, QToolBar#CommandToolBar {
     background-color: #ffffff;
     border-bottom: 1px solid #e2e8f0;
-    padding: 6px 8px;
+    padding: 5px 8px;
     spacing: 4px;
 }
-QToolBar#NavigationToolBar QToolButton {
+QToolBar#CommandToolBar {
+    background-color: #f8fafc;
+    padding: 4px 8px;
+}
+QToolBar#NavigationToolBar QToolButton,
+QToolBar#CommandToolBar QToolButton {
     background-color: transparent;
     border: 1px solid transparent;
     border-radius: 6px;
-    padding: 5px;
+    padding: 4px 6px;
+    color: #1e293b;
 }
-QToolBar#NavigationToolBar QToolButton:hover:enabled {
+QToolBar#NavigationToolBar QToolButton:hover:enabled,
+QToolBar#CommandToolBar QToolButton:hover:enabled {
     background-color: #f1f5f9;
     border-color: #cbd5e1;
 }
+QToolBar#CommandToolBar QToolButton:hover:enabled {
+    background-color: #e2e8f0;
+}
 QToolBar#NavigationToolBar QToolButton:pressed:enabled,
-QToolBar#NavigationToolBar QToolButton:checked {
+QToolBar#NavigationToolBar QToolButton:checked,
+QToolBar#CommandToolBar QToolButton:pressed:enabled {
     background-color: #dbeafe;
     border-color: #93c5fd;
     color: #1e3a8a;
+}
+QToolBar#CommandToolBar QToolButton:disabled {
+    color: #94a3b8;
 }
 QWidget#BreadcrumbBar {
     background-color: #f8fafc;
@@ -276,6 +303,48 @@ class _SearchLineEdit(QLineEdit):
         super().keyPressEvent(event)
 
 
+class _LineEditShortcutGuard(QObject):
+    """Prevents window file-operation shortcuts from stealing text-edit keys in QLineEdits."""
+
+    _PROTECTED_CTRL_KEYS = frozenset(
+        {
+            Qt.Key.Key_C,
+            Qt.Key.Key_X,
+            Qt.Key.Key_V,
+            Qt.Key.Key_A,
+            Qt.Key.Key_Z,
+            Qt.Key.Key_Y,
+            Qt.Key.Key_N,
+        }
+    )
+    _PROTECTED_PLAIN_KEYS = frozenset(
+        {
+            Qt.Key.Key_Delete,
+            Qt.Key.Key_Backspace,
+            Qt.Key.Key_Return,
+            Qt.Key.Key_Enter,
+            Qt.Key.Key_Escape,
+            Qt.Key.Key_F2,
+        }
+    )
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            event.type() == QEvent.Type.ShortcutOverride
+            and isinstance(watched, QLineEdit)
+            and isinstance(event, QKeyEvent)
+        ):
+            mods = event.modifiers()
+            key = event.key()
+            if key in self._PROTECTED_PLAIN_KEYS:
+                event.accept()
+                return True
+            if (mods & Qt.KeyboardModifier.ControlModifier) and key in self._PROTECTED_CTRL_KEYS:
+                event.accept()
+                return True
+        return super().eventFilter(watched, event)
+
+
 class MainWindow(QMainWindow):
     """Primary desktop window hosting navigation, sidebar, file views, search, and details."""
 
@@ -287,6 +356,10 @@ class MainWindow(QMainWindow):
         locations_provider: Callable[[], list[LocationEntry]] = get_standard_locations,
         drives_provider: Callable[[], list[DriveInfo]] = discover_drives,
         search_debounce_ms: int = 150,
+        action_controller: FileActionController | None = None,
+        open_file_fn: Callable[[str], None] | None = None,
+        confirm_shutdown_fn: Callable[[QWidget | None], bool] = dialogs.confirm_cancel_transfer_on_close,
+        shutdown_wait_ms: int = 5000,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -296,6 +369,8 @@ class MainWindow(QMainWindow):
         self._history: list[Path] = []
         self._history_index: int = -1
         self._current_path: Path | None = None
+        self._confirm_shutdown = confirm_shutdown_fn
+        self._shutdown_wait_ms = shutdown_wait_ms
 
         if self._db is not None:
             try:
@@ -313,6 +388,13 @@ class MainWindow(QMainWindow):
 
         self._table_model = FileTableModel(self)
         self._proxy_model = FileSortProxyModel(self)
+        self._shortcut_guard = _LineEditShortcutGuard(self)
+
+        self.actions_controller = action_controller or FileActionController(
+            self,
+            db=self._db,
+            open_file_fn=open_file_fn,
+        )
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -320,8 +402,10 @@ class MainWindow(QMainWindow):
         self._search_timer.timeout.connect(self._apply_search_filter)
 
         self._build_toolbar()
+        self._build_command_toolbar()
         self._build_central_layout(locations_provider, drives_provider)
         self._build_status_bar()
+        self._install_shortcut_guards()
         self._connect_signals()
 
         self.set_view_mode(self._view_mode, persist=False)
@@ -436,6 +520,75 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(search_frame)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
 
+    def _build_command_toolbar(self) -> None:
+        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+        cmd_bar = QToolBar("File Operations", self)
+        cmd_bar.setObjectName("CommandToolBar")
+        cmd_bar.setMovable(False)
+        cmd_bar.setFloatable(False)
+        cmd_bar.setIconSize(QSize(16, 16))
+        cmd_bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+
+        style = self.style()
+
+        self.new_folder_action = QAction(
+            style.standardIcon(QStyle.StandardPixmap.SP_FileDialogNewFolder),
+            "New Folder",
+            self,
+        )
+        self.new_folder_action.setShortcut(QKeySequence("Ctrl+Shift+N"))
+        self.new_folder_action.setToolTip("Create new folder (Ctrl+Shift+N)")
+
+        self.open_action = QAction(
+            style.standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton),
+            "Open",
+            self,
+        )
+        self.open_action.setToolTip("Open selected item (Enter)")
+
+        self.cut_action = QAction("Cut", self)
+        self.cut_action.setShortcut(QKeySequence("Ctrl+X"))
+        self.cut_action.setToolTip("Cut (Ctrl+X)")
+
+        self.copy_action = QAction("Copy", self)
+        self.copy_action.setShortcut(QKeySequence("Ctrl+C"))
+        self.copy_action.setToolTip("Copy (Ctrl+C)")
+
+        self.paste_action = QAction("Paste", self)
+        self.paste_action.setShortcut(QKeySequence("Ctrl+V"))
+        self.paste_action.setToolTip("Paste (Ctrl+V)")
+
+        self.rename_action = QAction("Rename", self)
+        self.rename_action.setShortcut(QKeySequence("F2"))
+        self.rename_action.setToolTip("Rename (F2)")
+
+        self.delete_action = QAction(
+            style.standardIcon(QStyle.StandardPixmap.SP_TrashIcon),
+            "Delete",
+            self,
+        )
+        self.delete_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Delete))
+        self.delete_action.setToolTip("Move to Recycle Bin (Delete)")
+
+        self.properties_action = QAction("Properties / Details", self)
+        self.properties_action.setToolTip("Inspect item details")
+
+        cmd_bar.addAction(self.new_folder_action)
+        cmd_bar.addSeparator()
+        cmd_bar.addAction(self.cut_action)
+        cmd_bar.addAction(self.copy_action)
+        cmd_bar.addAction(self.paste_action)
+        cmd_bar.addSeparator()
+        cmd_bar.addAction(self.rename_action)
+        cmd_bar.addAction(self.delete_action)
+
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, cmd_bar)
+
+    def _install_shortcut_guards(self) -> None:
+        self.search_input.installEventFilter(self._shortcut_guard)
+        for line_edit in self.breadcrumbs.findChildren(QLineEdit):
+            line_edit.installEventFilter(self._shortcut_guard)
+
     def _build_central_layout(
         self,
         locations_provider: Callable[[], list[LocationEntry]],
@@ -527,6 +680,15 @@ class MainWindow(QMainWindow):
         self.list_view_action.triggered.connect(lambda: self.set_view_mode("list"))
         self.grid_view_action.triggered.connect(lambda: self.set_view_mode("grid"))
 
+        self.new_folder_action.triggered.connect(self.create_new_folder)
+        self.open_action.triggered.connect(self.open_selected)
+        self.cut_action.triggered.connect(self.cut_selected)
+        self.copy_action.triggered.connect(self.copy_selected)
+        self.paste_action.triggered.connect(self.paste_here)
+        self.rename_action.triggered.connect(self.rename_selected)
+        self.delete_action.triggered.connect(self.delete_selected)
+        self.properties_action.triggered.connect(self.show_selected_properties)
+
         self.search_input.textChanged.connect(self._on_search_text_changed)
         self.search_input.returnPressed.connect(self._apply_search_filter)
         self.search_input.escape_pressed.connect(self._on_search_escape)
@@ -540,6 +702,16 @@ class MainWindow(QMainWindow):
         self.file_view.entry_activated.connect(self._on_entry_activated)
         self.grid_view.entry_activated.connect(self._on_entry_activated)
         self.file_view.selection_changed_entries.connect(self._on_selection_changed)
+
+        self.file_view.context_menu_requested.connect(self._on_context_menu_requested)
+        self.grid_view.context_menu_requested.connect(self._on_context_menu_requested)
+        self.empty_state.context_menu_requested.connect(self._on_context_menu_requested)
+
+        self.actions_controller.refresh_requested.connect(self._on_operation_refresh)
+        self.actions_controller.cut_paths_changed.connect(self._table_model.set_cut_paths)
+        self.actions_controller.clipboard_changed.connect(self._update_operation_actions)
+        self.actions_controller.status_message.connect(self.statusBar().showMessage)
+        self.actions_controller.notice_message.connect(self.show_notice)
 
     def _load_initial_directory(self, initial_dir: Path | None) -> None:
         candidate = initial_dir or Path.home()
@@ -780,20 +952,177 @@ class MainWindow(QMainWindow):
             self.navigate_to(self._current_path, record_history=False)
 
     def _on_entry_activated(self, entry: FileEntry) -> None:
-        if entry.is_dir:
-            self.navigate_to(entry.path)
+        self.actions_controller.open_entry(entry, navigate_cb=self.navigate_to)
+
+    def create_new_folder(self) -> None:
+        """Create a new folder inside the active directory."""
+        self.actions_controller.create_new_folder(self._current_path)
+
+    def open_selected(self) -> None:
+        """Open the single selected file or folder."""
+        selected = self.file_view.selected_entries()
+        if len(selected) == 1:
+            self._on_entry_activated(selected[0])
+
+    def copy_selected(self) -> None:
+        """Copy selected files and folders to the internal clipboard."""
+        self.actions_controller.copy_items(
+            self.file_view.selected_entries(),
+            self._current_path,
+        )
+
+    def cut_selected(self) -> None:
+        """Cut selected files and folders for moving."""
+        self.actions_controller.cut_items(
+            self.file_view.selected_entries(),
+            self._current_path,
+        )
+
+    def paste_here(self) -> None:
+        """Paste clipboard items into the active directory."""
+        self.actions_controller.paste_into(self._current_path)
+
+    def rename_selected(self) -> None:
+        """Rename the single selected file or folder."""
+        selected = self.file_view.selected_entries()
+        if len(selected) == 1:
+            self.actions_controller.rename_entry(selected[0])
+
+    def delete_selected(self) -> None:
+        """Move selected items to the Windows Recycle Bin after confirmation."""
+        self.actions_controller.delete_entries(self.file_view.selected_entries())
+
+    def show_selected_properties(self) -> None:
+        """Ensure the Details Panel reflects the current selection and focus it."""
+        selected = self.file_view.selected_entries()
+        self.details_panel.show_selection(selected)
+        self.details_panel.setFocus()
+
+    def build_context_menu(self, has_item: bool) -> QMenu:
+        """Build the context menu for an item click (`has_item=True`) or empty space."""
+        self._update_operation_actions()
+        menu = QMenu(self)
+        if has_item:
+            menu.addAction(self.open_action)
+            menu.addSeparator()
+            menu.addAction(self.cut_action)
+            menu.addAction(self.copy_action)
+            menu.addAction(self.rename_action)
+            menu.addAction(self.delete_action)
+            menu.addSeparator()
+            menu.addAction(self.properties_action)
         else:
-            size_text = format_size(entry.size_bytes, is_dir=False)
-            self.statusBar().showMessage(f"File: {entry.name} ({size_text})", 4000)
+            menu.addAction(self.new_folder_action)
+            menu.addAction(self.paste_action)
+            menu.addSeparator()
+            menu.addAction(self.refresh_action)
+        return menu
+
+    def _on_context_menu_requested(self, global_pos: QPoint, has_item: bool) -> None:
+        menu = self.build_context_menu(has_item)
+        menu.exec(global_pos)
+        menu.deleteLater()
+
+    def _on_operation_refresh(
+        self,
+        target_dir: Path | None,
+        select_paths: list[Path],
+    ) -> None:
+        if target_dir is not None and (
+            self._current_path is None
+            or _norm_path(self._current_path) != _norm_path(target_dir)
+        ):
+            self._update_operation_actions()
+            return
+
+        self.refresh()
+        if select_paths:
+            self._select_paths(select_paths)
+        self._update_operation_actions()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Cancel and wait safely for active background transfers before destroying QThreads."""
+        if not self.actions_controller.is_paste_busy():
+            self.actions_controller.mark_shutting_down()
+            super().closeEvent(event)
+            return
+
+        if not self._confirm_shutdown(self):
+            event.ignore()
+            return
+
+        if self.actions_controller.cancel_and_wait(timeout_ms=self._shutdown_wait_ms):
+            super().closeEvent(event)
+            return
+
+        self.show_notice(
+            "A file operation is still finishing; please wait before closing the window."
+        )
+        event.ignore()
+
+    def _select_paths(self, target_paths: list[Path]) -> None:
+        """Select matching items by path in the active view after an operation."""
+        wanted = {_norm_path(p) for p in target_paths}
+        matching_rows: list[int] = []
+        for proxy_row in range(self._proxy_model.rowCount()):
+            entry = self._proxy_model.entry_at_proxy_index(
+                self._proxy_model.index(proxy_row, 0)
+            )
+            if entry is not None and _norm_path(entry.path) in wanted:
+                matching_rows.append(proxy_row)
+
+        if not matching_rows and self._proxy_model.search_query():
+            self.clear_search(restore_focus=False)
+            for proxy_row in range(self._proxy_model.rowCount()):
+                entry = self._proxy_model.entry_at_proxy_index(
+                    self._proxy_model.index(proxy_row, 0)
+                )
+                if entry is not None and _norm_path(entry.path) in wanted:
+                    matching_rows.append(proxy_row)
+
+        selection_model = self.file_view.selectionModel()
+        if selection_model is None or not matching_rows:
+            return
+
+        flags = QItemSelectionModel.SelectionFlag.Select
+        if self._view_mode == "list":
+            flags |= QItemSelectionModel.SelectionFlag.Rows
+
+        selection_model.clearSelection()
+        for row in matching_rows:
+            idx = self._proxy_model.index(row, 0)
+            selection_model.select(idx, flags)
+
+        first_idx = self._proxy_model.index(matching_rows[0], 0)
+        selection_model.setCurrentIndex(first_idx, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.active_view().scrollTo(first_idx, QAbstractItemView.ScrollHint.EnsureVisible)
 
     def _on_selection_changed(self, selected: list[FileEntry]) -> None:
         self.details_panel.show_selection(selected)
         self._update_selection_status(selected)
+        self._update_operation_actions()
 
     def _refresh_selection_and_status(self) -> None:
         selected = self.file_view.selected_entries()
         self.details_panel.show_selection(selected)
         self._update_selection_status(selected)
+        self._update_operation_actions()
+
+    def _update_operation_actions(self) -> None:
+        has_dir = self._current_path is not None
+        selected = self.file_view.selected_entries()
+        count = len(selected)
+        has_clipboard = self.actions_controller.clipboard.has_items
+        busy = self.actions_controller.is_paste_busy()
+
+        self.new_folder_action.setEnabled(has_dir)
+        self.open_action.setEnabled(count == 1)
+        self.cut_action.setEnabled(count >= 1)
+        self.copy_action.setEnabled(count >= 1)
+        self.paste_action.setEnabled(has_dir and has_clipboard and not busy)
+        self.rename_action.setEnabled(count == 1)
+        self.delete_action.setEnabled(count >= 1)
+        self.properties_action.setEnabled(count >= 1)
 
     def _update_nav_actions(self) -> None:
         self.back_action.setEnabled(self._history_index > 0)
@@ -806,6 +1135,7 @@ class MainWindow(QMainWindow):
         )
         self.up_action.setEnabled(can_go_up)
         self.refresh_action.setEnabled(self._current_path is not None)
+        self._update_operation_actions()
 
     def _update_directory_status(self, entries: list[FileEntry]) -> None:
         query = self._proxy_model.raw_search_query()

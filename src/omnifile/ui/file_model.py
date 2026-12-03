@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from PySide6.QtCore import QAbstractTableModel, QFileInfo, QModelIndex, QObject, QSortFilterProxyModel, Qt
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QFileIconProvider
 
 from omnifile.core.formatting import classify_file_type, format_size, format_timestamp
@@ -36,8 +37,10 @@ class FileTableModel(QAbstractTableModel):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._entries: list[FileEntry] = []
+        self._cut_paths: set[str] = set()
         self._icon_provider = QFileIconProvider()
         self._icon_cache: dict[tuple[bool, str], QIcon] = {}
+        self._dimmed_icon_cache: dict[tuple[bool, str], QIcon] = {}
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         if parent.isValid():
@@ -76,30 +79,73 @@ class FileTableModel(QAbstractTableModel):
         self._entries = []
         self.endResetModel()
 
+    def set_cut_paths(self, paths: list[Any]) -> None:
+        """Mark paths staged for cutting so both views render them dimmed."""
+        normalized = {
+            os.path.normcase(os.path.abspath(str(p)))
+            for p in paths
+        }
+        if normalized == self._cut_paths:
+            return
+        self._cut_paths = normalized
+        if self._entries:
+            top_left = self.index(0, 0)
+            bottom_right = self.index(len(self._entries) - 1, len(_COLUMNS) - 1)
+            self.dataChanged.emit(
+                top_left,
+                bottom_right,
+                [Qt.ItemDataRole.ForegroundRole, Qt.ItemDataRole.DecorationRole],
+            )
+
+    def is_cut_entry(self, entry: FileEntry) -> bool:
+        """Return True if `entry` is currently marked for cutting."""
+        if not self._cut_paths:
+            return False
+        return os.path.normcase(os.path.abspath(str(entry.path))) in self._cut_paths
+
     def entry_at(self, row: int) -> FileEntry | None:
         """Return the FileEntry at the given source row index."""
         if 0 <= row < len(self._entries):
             return self._entries[row]
         return None
 
-    def icon_for_entry(self, entry: FileEntry) -> QIcon:
+    def icon_for_entry(self, entry: FileEntry, *, dimmed: bool = False) -> QIcon:
         """Return a cached native icon without probing locked or slow target files."""
         key = (entry.is_dir, "" if entry.is_dir else entry.extension)
         cached = self._icon_cache.get(key)
-        if cached is not None:
+        if cached is None:
+            if entry.is_dir:
+                icon = self._icon_provider.icon(QFileIconProvider.IconType.Folder)
+            elif entry.extension:
+                icon = self._icon_provider.icon(QFileInfo(f"item{entry.extension}"))
+                if icon.isNull():
+                    icon = self._icon_provider.icon(QFileIconProvider.IconType.File)
+            else:
+                icon = self._icon_provider.icon(QFileIconProvider.IconType.File)
+            self._icon_cache[key] = icon
+            cached = icon
+
+        if not dimmed:
             return cached
 
-        if entry.is_dir:
-            icon = self._icon_provider.icon(QFileIconProvider.IconType.Folder)
-        elif entry.extension:
-            icon = self._icon_provider.icon(QFileInfo(f"item{entry.extension}"))
-            if icon.isNull():
-                icon = self._icon_provider.icon(QFileIconProvider.IconType.File)
-        else:
-            icon = self._icon_provider.icon(QFileIconProvider.IconType.File)
+        dimmed_cached = self._dimmed_icon_cache.get(key)
+        if dimmed_cached is not None:
+            return dimmed_cached
 
-        self._icon_cache[key] = icon
-        return icon
+        dimmed_icon = QIcon()
+        for size in (20, 48):
+            src_pix = cached.pixmap(size, size)
+            if src_pix.isNull():
+                continue
+            target_pix = QPixmap(src_pix.size())
+            target_pix.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(target_pix)
+            painter.setOpacity(0.45)
+            painter.drawPixmap(0, 0, src_pix)
+            painter.end()
+            dimmed_icon.addPixmap(target_pix)
+        self._dimmed_icon_cache[key] = dimmed_icon
+        return dimmed_icon
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if not index.isValid():
@@ -136,7 +182,12 @@ class FileTableModel(QAbstractTableModel):
                 return entry.modified_at.timestamp() if entry.modified_at is not None else 0.0
 
         if role == Qt.ItemDataRole.DecorationRole and col == 0:
-            return self.icon_for_entry(entry)
+            return self.icon_for_entry(entry, dimmed=self.is_cut_entry(entry))
+
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if self.is_cut_entry(entry):
+                return QBrush(QColor("#94a3b8"))
+            return None
 
         if role == Qt.ItemDataRole.TextAlignmentRole:
             if col == 2:

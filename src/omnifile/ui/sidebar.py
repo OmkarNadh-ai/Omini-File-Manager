@@ -30,10 +30,11 @@ def _norm_path(path: Path) -> str:
 
 
 class SidebarWidget(QWidget):
-    """Sidebar displaying standard locations (Home, Desktop, etc.), Recent Files, and drives."""
+    """Sidebar displaying standard locations (Home, Desktop, etc.), Recent Files, Storage Analysis, and drives."""
 
     location_selected = Signal(object)
     recent_files_requested = Signal()
+    storage_analysis_requested = Signal()
 
     def __init__(
         self,
@@ -63,6 +64,16 @@ class SidebarWidget(QWidget):
         self.recent_button.setIconSize(QSize(18, 18))
         self.recent_button.clicked.connect(self._on_recent_clicked)
 
+        self.storage_button = QPushButton("Storage Analysis", self)
+        self.storage_button.setObjectName("SidebarStorageButton")
+        self.storage_button.setCheckable(True)
+        self.storage_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.storage_button.setIcon(
+            self._standard_icon(QStyle.StandardPixmap.SP_DriveHDIcon)
+        )
+        self.storage_button.setIconSize(QSize(18, 18))
+        self.storage_button.clicked.connect(self._on_storage_clicked)
+
         self._tree = QTreeWidget(self)
         self._tree.setObjectName("SidebarTree")
         self._tree.setHeaderHidden(True)
@@ -74,6 +85,7 @@ class SidebarWidget(QWidget):
         self._tree.itemClicked.connect(self._on_item_clicked)
 
         layout.addWidget(self.recent_button)
+        layout.addWidget(self.storage_button)
         layout.addWidget(self._tree, 1)
         self.refresh_locations()
 
@@ -165,6 +177,8 @@ class SidebarWidget(QWidget):
         """Highlight the sidebar item matching `path`, or clear selection if none matches."""
         with QSignalBlocker(self.recent_button):
             self.recent_button.setChecked(False)
+        with QSignalBlocker(self.storage_button):
+            self.storage_button.setChecked(False)
         key = _norm_path(path)
         item = self._path_items.get(key)
         with QSignalBlocker(self._tree):
@@ -179,12 +193,28 @@ class SidebarWidget(QWidget):
         with QSignalBlocker(self._tree):
             self._tree.clearSelection()
             self._tree.setCurrentItem(None)
+        with QSignalBlocker(self.storage_button):
+            self.storage_button.setChecked(False)
         with QSignalBlocker(self.recent_button):
             self.recent_button.setChecked(True)
+
+    def highlight_storage_analysis(self) -> None:
+        """Highlight the Storage Analysis navigation entry and clear folder selection."""
+        with QSignalBlocker(self._tree):
+            self._tree.clearSelection()
+            self._tree.setCurrentItem(None)
+        with QSignalBlocker(self.recent_button):
+            self.recent_button.setChecked(False)
+        with QSignalBlocker(self.storage_button):
+            self.storage_button.setChecked(True)
 
     def _on_recent_clicked(self) -> None:
         self.highlight_recent()
         self.recent_files_requested.emit()
+
+    def _on_storage_clicked(self) -> None:
+        self.highlight_storage_analysis()
+        self.storage_analysis_requested.emit()
 
     def _on_item_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
         target = item.data(0, _PATH_ROLE)

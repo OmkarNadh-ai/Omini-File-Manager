@@ -46,6 +46,7 @@ from omnifile.core.file_ops import list_directory
 from omnifile.core.formatting import format_size
 from omnifile.core.locations import discover_drives, get_standard_locations
 from omnifile.core.models import DriveInfo, FileEntry, LocationEntry
+from omnifile.core.storage_analysis import get_drive_storage_summaries
 from omnifile.storage.database import DatabaseError, DatabaseManager
 from omnifile.ui import dialogs
 from omnifile.ui.breadcrumbs import BreadcrumbBar
@@ -54,6 +55,8 @@ from omnifile.ui.file_actions import FileActionController
 from omnifile.ui.file_model import FileSortProxyModel, FileTableModel
 from omnifile.ui.file_views import EmptyStateWidget, FileGridView, FileListView
 from omnifile.ui.sidebar import SidebarWidget
+from omnifile.ui.storage_view import StorageAnalysisView
+from omnifile.ui.storage_worker import StorageScanLoader
 
 _WINDOW_STYLESHEET = """
 QMainWindow {
@@ -333,7 +336,7 @@ QFrame#InlineNoticeBanner {
 QLabel#InlineNoticeLabel {
     color: #92400e;
 }
-QPushButton#SidebarRecentButton {
+QPushButton#SidebarRecentButton, QPushButton#SidebarStorageButton {
     text-align: left;
     background-color: #ffffff;
     border: 1px solid #dbe4f0;
@@ -343,11 +346,11 @@ QPushButton#SidebarRecentButton {
     font-weight: 600;
     color: #1e293b;
 }
-QPushButton#SidebarRecentButton:hover {
+QPushButton#SidebarRecentButton:hover, QPushButton#SidebarStorageButton:hover {
     background-color: #eef2ff;
     border-color: #bfdbfe;
 }
-QPushButton#SidebarRecentButton:checked {
+QPushButton#SidebarRecentButton:checked, QPushButton#SidebarStorageButton:checked {
     background-color: #dbeafe;
     border-color: #93c5fd;
     color: #1e40af;
@@ -476,6 +479,7 @@ class MainWindow(QMainWindow):
         open_file_fn: Callable[[str], None] | None = None,
         confirm_shutdown_fn: Callable[[QWidget | None], bool] = dialogs.confirm_cancel_transfer_on_close,
         confirm_clear_recent_fn: Callable[[QWidget | None], bool] = _confirm_clear_recent,
+        storage_loader: StorageScanLoader | None = None,
         shutdown_wait_ms: int = 5000,
         parent: QWidget | None = None,
     ) -> None:
@@ -483,8 +487,8 @@ class MainWindow(QMainWindow):
         self._db = db
         self._show_hidden = False
         self._view_mode = "list"
-        self._location_mode: Literal["directory", "recent"] = "directory"
-        self._history: list[tuple[Literal["directory", "recent"], Path | None]] = []
+        self._location_mode: Literal["directory", "recent", "storage"] = "directory"
+        self._history: list[tuple[Literal["directory", "recent", "storage"], Path | None]] = []
         self._history_index: int = -1
         self._current_path: Path | None = None
         self._saved_dir_sort_column: int = 0
@@ -493,6 +497,7 @@ class MainWindow(QMainWindow):
         self._confirm_clear_recent = confirm_clear_recent_fn
         self._shutdown_wait_ms = shutdown_wait_ms
         self._closing_in_progress = False
+        self._storage_loader_arg = storage_loader
 
         if self._db is not None:
             try:
@@ -789,7 +794,15 @@ class MainWindow(QMainWindow):
         recent_banner_layout.addWidget(self.recent_clear_button)
         self.recent_banner.setVisible(False)
 
-        self.view_stack = QStackedWidget(center_pane)
+        self._main_stack = QStackedWidget(center_pane)
+        self._main_stack.setObjectName("MainContentStack")
+
+        self._browser_page = QWidget(self._main_stack)
+        browser_layout = QVBoxLayout(self._browser_page)
+        browser_layout.setContentsMargins(0, 0, 0, 0)
+        browser_layout.setSpacing(0)
+
+        self.view_stack = QStackedWidget(self._browser_page)
         self.view_stack.setObjectName("FileViewStack")
 
         self.file_view = FileListView(self._table_model, self._proxy_model, self.view_stack)
@@ -804,9 +817,24 @@ class MainWindow(QMainWindow):
         self.view_stack.addWidget(self.grid_view)
         self.view_stack.addWidget(self.empty_state)
 
+        browser_layout.addWidget(self.recent_banner)
+        browser_layout.addWidget(self.view_stack, 1)
+
+        self.storage_view = StorageAnalysisView(
+            self._main_stack,
+            loader=self._storage_loader_arg,
+            drives_provider=lambda: get_drive_storage_summaries(
+                drives_provider=drives_provider
+            ),
+            shutdown_wait_ms=self._shutdown_wait_ms,
+        )
+
+        self._main_stack.addWidget(self._browser_page)
+        self._main_stack.addWidget(self.storage_view)
+        self._main_stack.setCurrentWidget(self._browser_page)
+
         center_layout.addWidget(self.notice_banner)
-        center_layout.addWidget(self.recent_banner)
-        center_layout.addWidget(self.view_stack, 1)
+        center_layout.addWidget(self._main_stack, 1)
 
         self.details_panel = DetailsPanel(
             self.splitter,
@@ -864,6 +892,7 @@ class MainWindow(QMainWindow):
 
         self.sidebar.location_selected.connect(self.navigate_to)
         self.sidebar.recent_files_requested.connect(self.show_recent_files)
+        self.sidebar.storage_analysis_requested.connect(self.show_storage_analysis)
         self.breadcrumbs.path_selected.connect(self.navigate_to)
         self.file_view.entry_activated.connect(self._on_entry_activated)
         self.grid_view.entry_activated.connect(self._on_entry_activated)
@@ -900,8 +929,8 @@ class MainWindow(QMainWindow):
         return self._current_path
 
     @property
-    def location_mode(self) -> Literal["directory", "recent"]:
-        """Return the active location mode ('directory' or 'recent')."""
+    def location_mode(self) -> Literal["directory", "recent", "storage"]:
+        """Return the active location mode ('directory', 'recent', or 'storage')."""
         return self._location_mode
 
     @property
@@ -928,8 +957,9 @@ class MainWindow(QMainWindow):
         if normalized == "list":
             self._ensure_full_row_selection()
 
-        self._sync_view_stack()
-        self._scroll_selection_into_view()
+        if self._location_mode != "storage":
+            self._sync_view_stack()
+            self._scroll_selection_into_view()
 
         if persist and self._db is not None:
             try:
@@ -968,6 +998,8 @@ class MainWindow(QMainWindow):
 
     def _sync_view_stack(self) -> None:
         """Display the active view or an empty/no-matches state based on applied filter."""
+        if self._location_mode == "storage":
+            return
         if self._proxy_model.rowCount() == 0:
             query = self._proxy_model.raw_search_query()
             if query:
@@ -984,6 +1016,8 @@ class MainWindow(QMainWindow):
         )
 
     def _focus_search(self) -> None:
+        if self._location_mode == "storage":
+            return
         self.search_input.setFocus()
         self.search_input.selectAll()
 
@@ -1041,6 +1075,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(error_msg, 5000)
             if self._location_mode == "recent":
                 self.sidebar.highlight_recent()
+            elif self._location_mode == "storage":
+                self.sidebar.highlight_storage_analysis()
             elif self._current_path is not None:
                 self.sidebar.highlight_path(self._current_path)
             self._update_nav_actions()
@@ -1054,6 +1090,8 @@ class MainWindow(QMainWindow):
         )
         self._location_mode = "directory"
         self._current_path = target
+        self._main_stack.setCurrentWidget(self._browser_page)
+        self.details_panel.setVisible(True)
         self.recent_banner.setVisible(False)
         self.search_input.setPlaceholderText("Search current folder...")
 
@@ -1204,18 +1242,23 @@ class MainWindow(QMainWindow):
 
         return entries, accessed_times, None
 
+    def _save_directory_sort_state(self) -> None:
+        header = self.file_view.horizontalHeader()
+        sort_col = header.sortIndicatorSection()
+        self._saved_dir_sort_column = sort_col if sort_col >= 0 else 0
+        self._saved_dir_sort_order = header.sortIndicatorOrder()
+
     def show_recent_files(self, *, record_history: bool = True) -> bool:
         """Switch the main pane to the virtual Recent Files view."""
         if self._location_mode == "directory":
-            header = self.file_view.horizontalHeader()
-            sort_col = header.sortIndicatorSection()
-            self._saved_dir_sort_column = sort_col if sort_col >= 0 else 0
-            self._saved_dir_sort_order = header.sortIndicatorOrder()
+            self._save_directory_sort_state()
 
         entries, accessed_times, error_msg = self._build_recent_entries()
         mode_changed = self._location_mode != "recent"
         self._location_mode = "recent"
         self._current_path = None
+        self._main_stack.setCurrentWidget(self._browser_page)
+        self.details_panel.setVisible(True)
         self.recent_banner.setVisible(True)
         self.search_input.setPlaceholderText("Search recent files...")
 
@@ -1250,6 +1293,37 @@ class MainWindow(QMainWindow):
         self._refresh_selection_and_status()
         if error_msg is not None:
             self.statusBar().showMessage(error_msg, 5000)
+        return True
+
+    def show_storage_analysis(self, *, record_history: bool = True) -> bool:
+        """Switch the main content pane to the reusable Storage Analysis page."""
+        if self._location_mode == "directory":
+            self._save_directory_sort_state()
+
+        self._location_mode = "storage"
+        self._current_path = None
+        self._search_timer.stop()
+        self.recent_banner.setVisible(False)
+        self.clear_notice()
+        self.details_panel.setVisible(False)
+        self._main_stack.setCurrentWidget(self.storage_view)
+
+        if record_history:
+            current_hist = self._history[self._history_index] if self._history_index >= 0 else None
+            if current_hist is None or current_hist[0] != "storage":
+                self._history = self._history[: self._history_index + 1]
+                self._history.append(("storage", None))
+                self._history_index = len(self._history) - 1
+
+        self.breadcrumbs.set_virtual_location(
+            "Storage Analysis",
+            tooltip="Inspect drive capacity and analyze folder storage usage",
+        )
+        self.sidebar.highlight_storage_analysis()
+        self._update_nav_actions()
+        self.statusBar().showMessage(
+            self.storage_view.status_message() or "Storage Analysis"
+        )
         return True
 
     def open_recent_containing_folder(self) -> bool:
@@ -1322,11 +1396,13 @@ class MainWindow(QMainWindow):
 
     def _activate_history_item(
         self,
-        item: tuple[Literal["directory", "recent"], Path | None],
+        item: tuple[Literal["directory", "recent", "storage"], Path | None],
     ) -> bool:
         mode, target = item
         if mode == "recent":
             return self.show_recent_files(record_history=False)
+        if mode == "storage":
+            return self.show_storage_analysis(record_history=False)
         if target is None:
             return False
         return self.navigate_to(target, record_history=False)
@@ -1365,28 +1441,41 @@ class MainWindow(QMainWindow):
         return self.navigate_to(parent)
 
     def refresh(self) -> None:
-        """Reload the active directory or recent files view and refresh sidebar locations."""
+        """Reload the active directory, recent files, or drive storage overview cleanly."""
         self.sidebar.refresh_locations()
         if self._location_mode == "recent":
             self.show_recent_files(record_history=False)
+        elif self._location_mode == "storage":
+            self.storage_view.refresh_drives()
+            self.statusBar().showMessage(
+                self.storage_view.status_message() or "Storage Analysis"
+            )
         elif self._current_path is not None:
             self.navigate_to(self._current_path, record_history=False)
 
     def _on_entry_activated(self, entry: FileEntry) -> None:
+        if self._location_mode == "storage":
+            return
         self.actions_controller.open_entry(entry, navigate_cb=self.navigate_to)
 
     def create_new_folder(self) -> None:
         """Create a new folder inside the active directory."""
+        if self._location_mode != "directory":
+            return
         self.actions_controller.create_new_folder(self._current_path)
 
     def open_selected(self) -> None:
         """Open the single selected file or folder."""
+        if self._location_mode == "storage":
+            return
         selected = self.file_view.selected_entries()
         if len(selected) == 1:
             self._on_entry_activated(selected[0])
 
     def copy_selected(self) -> None:
         """Copy selected files and folders to the internal clipboard."""
+        if self._location_mode == "storage":
+            return
         self.actions_controller.copy_items(
             self.file_view.selected_entries(),
             self._current_path,
@@ -1403,6 +1492,8 @@ class MainWindow(QMainWindow):
 
     def paste_here(self) -> None:
         """Paste clipboard items into the active directory."""
+        if self._location_mode != "directory":
+            return
         self.actions_controller.paste_into(self._current_path)
 
     def rename_selected(self) -> None:
@@ -1421,6 +1512,8 @@ class MainWindow(QMainWindow):
 
     def show_selected_properties(self) -> None:
         """Ensure the Details Panel reflects the current selection and focus it."""
+        if self._location_mode == "storage":
+            return
         selected = self.file_view.selected_entries()
         self.details_panel.show_selection(selected)
         self.details_panel.setFocus()
@@ -1510,6 +1603,13 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
 
+            if not self.storage_view.shutdown(timeout_ms=self._shutdown_wait_ms):
+                self.show_notice(
+                    "A storage analysis scan is still finishing; please wait before closing the window."
+                )
+                event.ignore()
+                return
+
             self.actions_controller.mark_shutting_down()
             super().closeEvent(event)
         finally:
@@ -1564,24 +1664,27 @@ class MainWindow(QMainWindow):
         self._update_operation_actions()
 
     def _update_operation_actions(self) -> None:
+        in_storage = self._location_mode == "storage"
         in_recent = self._location_mode == "recent"
-        has_dir = (not in_recent) and (self._current_path is not None)
-        selected = self.file_view.selected_entries()
+        has_dir = (self._location_mode == "directory") and (self._current_path is not None)
+        selected = [] if in_storage else self.file_view.selected_entries()
         count = len(selected)
         has_clipboard = self.actions_controller.clipboard.has_items
         busy = self.actions_controller.is_paste_busy()
         has_recent_rows = in_recent and self._table_model.rowCount() > 0
 
         self.new_folder_action.setEnabled(has_dir)
-        self.open_action.setEnabled(count == 1)
+        self.open_action.setEnabled(not in_storage and count == 1)
         self.cut_action.setEnabled(has_dir and count >= 1)
         self.copy_action.setEnabled(
-            count >= 1 and (not in_recent or all(e.metadata_error is None for e in selected))
+            (not in_storage)
+            and count >= 1
+            and (not in_recent or all(e.metadata_error is None for e in selected))
         )
         self.paste_action.setEnabled(has_dir and has_clipboard and not busy)
         self.rename_action.setEnabled(has_dir and count == 1)
         self.delete_action.setEnabled(has_dir and count >= 1)
-        self.properties_action.setEnabled(count >= 1)
+        self.properties_action.setEnabled(not in_storage and count >= 1)
 
         self.open_location_action.setEnabled(in_recent and count == 1)
         self.remove_recent_action.setEnabled(in_recent and count >= 1 and self._db is not None)
@@ -1590,18 +1693,23 @@ class MainWindow(QMainWindow):
         self.recent_clear_button.setEnabled(has_recent_rows and self._db is not None)
 
     def _update_nav_actions(self) -> None:
+        in_storage = self._location_mode == "storage"
         in_recent = self._location_mode == "recent"
         self.back_action.setEnabled(self._history_index > 0)
         self.forward_action.setEnabled(
             0 <= self._history_index < len(self._history) - 1
         )
         can_go_up = (
-            not in_recent
+            self._location_mode == "directory"
             and self._current_path is not None
             and _norm_path(self._current_path.parent) != _norm_path(self._current_path)
         )
         self.up_action.setEnabled(can_go_up)
-        self.refresh_action.setEnabled(in_recent or self._current_path is not None)
+        self.refresh_action.setEnabled(in_recent or in_storage or self._current_path is not None)
+        self.list_view_action.setEnabled(not in_storage)
+        self.grid_view_action.setEnabled(not in_storage)
+        self.search_input.setEnabled(not in_storage)
+        self.clear_search_button.setEnabled(not in_storage and bool(self.search_input.text()))
         self._update_operation_actions()
 
     def _update_directory_status(self, entries: list[FileEntry]) -> None:

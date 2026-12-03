@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from PySide6.QtCore import (
     QEvent,
@@ -26,6 +29,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -271,6 +275,56 @@ QLabel#DetailsWarningLabel {
 QFrame#DetailsDivider {
     color: #e2e8f0;
 }
+QLabel#DetailsSectionHeader {
+    color: #475569;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#PreviewImageLabel, QLabel#PreviewPdfLabel {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 4px;
+}
+QPlainTextEdit#PreviewTextEdit {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    color: #1e293b;
+    padding: 6px;
+}
+QLabel#PreviewNoticeLabel {
+    background-color: #fef3c7;
+    border: 1px solid #fcd34d;
+    border-radius: 4px;
+    padding: 4px 6px;
+    color: #92400e;
+    font-size: 11px;
+}
+QLabel#PreviewMetaLabel, QLabel#PreviewStatusLabel, QLabel#PreviewUnsupportedLabel, QLabel#PreviewPdfPageLabel {
+    color: #64748b;
+}
+QLabel#PreviewErrorLabel {
+    background-color: #fef2f2;
+    border: 1px solid #fecaca;
+    border-radius: 6px;
+    padding: 8px;
+    color: #991b1b;
+}
+QPushButton#PreviewPdfPrevButton, QPushButton#PreviewPdfNextButton {
+    background-color: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    padding: 4px 10px;
+    color: #1e293b;
+}
+QPushButton#PreviewPdfPrevButton:hover:enabled, QPushButton#PreviewPdfNextButton:hover:enabled {
+    background-color: #f1f5f9;
+}
+QPushButton#PreviewPdfPrevButton:disabled, QPushButton#PreviewPdfNextButton:disabled {
+    color: #94a3b8;
+    background-color: #f8fafc;
+}
 QFrame#InlineNoticeBanner {
     background-color: #fef3c7;
     border-bottom: 1px solid #fcd34d;
@@ -278,6 +332,48 @@ QFrame#InlineNoticeBanner {
 }
 QLabel#InlineNoticeLabel {
     color: #92400e;
+}
+QPushButton#SidebarRecentButton {
+    text-align: left;
+    background-color: #ffffff;
+    border: 1px solid #dbe4f0;
+    border-radius: 6px;
+    padding: 7px 10px;
+    margin-bottom: 4px;
+    font-weight: 600;
+    color: #1e293b;
+}
+QPushButton#SidebarRecentButton:hover {
+    background-color: #eef2ff;
+    border-color: #bfdbfe;
+}
+QPushButton#SidebarRecentButton:checked {
+    background-color: #dbeafe;
+    border-color: #93c5fd;
+    color: #1e40af;
+}
+QFrame#RecentFilesBanner {
+    background-color: #f8fafc;
+    border-bottom: 1px solid #e2e8f0;
+    padding: 4px 8px;
+}
+QLabel#RecentFilesBannerLabel {
+    color: #334155;
+    font-weight: 500;
+}
+QPushButton#RecentBannerButton {
+    background-color: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    padding: 3px 10px;
+    color: #1e293b;
+}
+QPushButton#RecentBannerButton:hover:enabled {
+    background-color: #f1f5f9;
+}
+QPushButton#RecentBannerButton:disabled {
+    color: #94a3b8;
+    background-color: #f8fafc;
 }
 QStatusBar {
     background-color: #ffffff;
@@ -289,6 +385,26 @@ QStatusBar {
 
 def _norm_path(path: Path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _confirm_clear_recent(parent: QWidget | None) -> bool:
+    return (
+        QMessageBox.question(
+            parent,
+            "Clear Recent History",
+            "Clear all recent file history? Files on disk will not be deleted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        == QMessageBox.StandardButton.Yes
+    )
+
+
+def _parse_iso_timestamp(raw: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
 
 
 class _SearchLineEdit(QLineEdit):
@@ -359,6 +475,7 @@ class MainWindow(QMainWindow):
         action_controller: FileActionController | None = None,
         open_file_fn: Callable[[str], None] | None = None,
         confirm_shutdown_fn: Callable[[QWidget | None], bool] = dialogs.confirm_cancel_transfer_on_close,
+        confirm_clear_recent_fn: Callable[[QWidget | None], bool] = _confirm_clear_recent,
         shutdown_wait_ms: int = 5000,
         parent: QWidget | None = None,
     ) -> None:
@@ -366,11 +483,16 @@ class MainWindow(QMainWindow):
         self._db = db
         self._show_hidden = False
         self._view_mode = "list"
-        self._history: list[Path] = []
+        self._location_mode: Literal["directory", "recent"] = "directory"
+        self._history: list[tuple[Literal["directory", "recent"], Path | None]] = []
         self._history_index: int = -1
         self._current_path: Path | None = None
+        self._saved_dir_sort_column: int = 0
+        self._saved_dir_sort_order: Qt.SortOrder = Qt.SortOrder.AscendingOrder
         self._confirm_shutdown = confirm_shutdown_fn
+        self._confirm_clear_recent = confirm_clear_recent_fn
         self._shutdown_wait_ms = shutdown_wait_ms
+        self._closing_in_progress = False
 
         if self._db is not None:
             try:
@@ -573,6 +695,15 @@ class MainWindow(QMainWindow):
         self.properties_action = QAction("Properties / Details", self)
         self.properties_action.setToolTip("Inspect item details")
 
+        self.open_location_action = QAction("Open File Location", self)
+        self.open_location_action.setToolTip("Open containing folder")
+
+        self.remove_recent_action = QAction("Remove from Recent", self)
+        self.remove_recent_action.setToolTip("Remove selected item(s) from recent history")
+
+        self.clear_recent_action = QAction("Clear Recent History", self)
+        self.clear_recent_action.setToolTip("Clear recent file history")
+
         cmd_bar.addAction(self.new_folder_action)
         cmd_bar.addSeparator()
         cmd_bar.addAction(self.cut_action)
@@ -629,6 +760,35 @@ class MainWindow(QMainWindow):
         banner_layout.addWidget(dismiss_btn)
         self.notice_banner.setVisible(False)
 
+        self.recent_banner = QFrame(center_pane)
+        self.recent_banner.setObjectName("RecentFilesBanner")
+        recent_banner_layout = QHBoxLayout(self.recent_banner)
+        recent_banner_layout.setContentsMargins(10, 4, 10, 4)
+        recent_banner_layout.setSpacing(8)
+
+        recent_label = QLabel(
+            "Recent Files — History reflects previously opened files",
+            self.recent_banner,
+        )
+        recent_label.setObjectName("RecentFilesBannerLabel")
+
+        self.recent_remove_button = QPushButton("Remove Selected", self.recent_banner)
+        self.recent_remove_button.setObjectName("RecentBannerButton")
+        self.recent_remove_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.recent_remove_button.setEnabled(False)
+        self.recent_remove_button.clicked.connect(self.remove_recent_selected)
+
+        self.recent_clear_button = QPushButton("Clear History", self.recent_banner)
+        self.recent_clear_button.setObjectName("RecentBannerButton")
+        self.recent_clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.recent_clear_button.setEnabled(False)
+        self.recent_clear_button.clicked.connect(self.clear_recent_history)
+
+        recent_banner_layout.addWidget(recent_label, 1)
+        recent_banner_layout.addWidget(self.recent_remove_button)
+        recent_banner_layout.addWidget(self.recent_clear_button)
+        self.recent_banner.setVisible(False)
+
         self.view_stack = QStackedWidget(center_pane)
         self.view_stack.setObjectName("FileViewStack")
 
@@ -645,14 +805,16 @@ class MainWindow(QMainWindow):
         self.view_stack.addWidget(self.empty_state)
 
         center_layout.addWidget(self.notice_banner)
+        center_layout.addWidget(self.recent_banner)
         center_layout.addWidget(self.view_stack, 1)
 
         self.details_panel = DetailsPanel(
             self.splitter,
             icon_lookup=self._table_model.icon_for_entry,
+            shutdown_wait_ms=self._shutdown_wait_ms,
         )
         self.details_panel.setMinimumWidth(210)
-        self.details_panel.setMaximumWidth(380)
+        self.details_panel.setMaximumWidth(460)
 
         self.splitter.addWidget(self.sidebar)
         self.splitter.addWidget(center_pane)
@@ -688,6 +850,9 @@ class MainWindow(QMainWindow):
         self.rename_action.triggered.connect(self.rename_selected)
         self.delete_action.triggered.connect(self.delete_selected)
         self.properties_action.triggered.connect(self.show_selected_properties)
+        self.open_location_action.triggered.connect(self.open_recent_containing_folder)
+        self.remove_recent_action.triggered.connect(self.remove_recent_selected)
+        self.clear_recent_action.triggered.connect(self.clear_recent_history)
 
         self.search_input.textChanged.connect(self._on_search_text_changed)
         self.search_input.returnPressed.connect(self._apply_search_filter)
@@ -698,6 +863,7 @@ class MainWindow(QMainWindow):
         )
 
         self.sidebar.location_selected.connect(self.navigate_to)
+        self.sidebar.recent_files_requested.connect(self.show_recent_files)
         self.breadcrumbs.path_selected.connect(self.navigate_to)
         self.file_view.entry_activated.connect(self._on_entry_activated)
         self.grid_view.entry_activated.connect(self._on_entry_activated)
@@ -708,6 +874,7 @@ class MainWindow(QMainWindow):
         self.empty_state.context_menu_requested.connect(self._on_context_menu_requested)
 
         self.actions_controller.refresh_requested.connect(self._on_operation_refresh)
+        self.actions_controller.recent_files_changed.connect(self._on_recent_files_changed)
         self.actions_controller.cut_paths_changed.connect(self._table_model.set_cut_paths)
         self.actions_controller.clipboard_changed.connect(self._update_operation_actions)
         self.actions_controller.status_message.connect(self.statusBar().showMessage)
@@ -729,8 +896,13 @@ class MainWindow(QMainWindow):
 
     @property
     def current_path(self) -> Path | None:
-        """Return the active directory currently displayed."""
+        """Return the active directory currently displayed, or None in virtual views."""
         return self._current_path
+
+    @property
+    def location_mode(self) -> Literal["directory", "recent"]:
+        """Return the active location mode ('directory' or 'recent')."""
+        return self._location_mode
 
     @property
     def table_model(self) -> FileTableModel:
@@ -800,6 +972,8 @@ class MainWindow(QMainWindow):
             query = self._proxy_model.raw_search_query()
             if query:
                 self.empty_state.set_no_search_results(query)
+            elif self._location_mode == "recent":
+                self.empty_state.set_empty_recent()
             else:
                 self.empty_state.set_empty_folder()
             self.view_stack.setCurrentWidget(self.empty_state)
@@ -865,16 +1039,23 @@ class MainWindow(QMainWindow):
             error_msg = f"Cannot open '{target}': {listing.error}"
             self.show_notice(error_msg)
             self.statusBar().showMessage(error_msg, 5000)
-            if self._current_path is not None:
+            if self._location_mode == "recent":
+                self.sidebar.highlight_recent()
+            elif self._current_path is not None:
                 self.sidebar.highlight_path(self._current_path)
             self._update_nav_actions()
             return False
 
+        was_recent = self._location_mode != "directory"
         changed_directory = (
-            self._current_path is None
+            was_recent
+            or self._current_path is None
             or _norm_path(self._current_path) != _norm_path(target)
         )
+        self._location_mode = "directory"
         self._current_path = target
+        self.recent_banner.setVisible(False)
+        self.search_input.setPlaceholderText("Search current folder...")
 
         if listing.skipped_count > 0:
             self.show_notice(
@@ -885,9 +1066,15 @@ class MainWindow(QMainWindow):
             self.clear_notice()
 
         if record_history:
-            if self._history_index == -1 or _norm_path(self._history[self._history_index]) != _norm_path(target):
+            current_hist = self._history[self._history_index] if self._history_index >= 0 else None
+            if (
+                current_hist is None
+                or current_hist[0] != "directory"
+                or current_hist[1] is None
+                or _norm_path(current_hist[1]) != _norm_path(target)
+            ):
                 self._history = self._history[: self._history_index + 1]
-                self._history.append(target)
+                self._history.append(("directory", target))
                 self._history_index = len(self._history) - 1
 
         if changed_directory:
@@ -898,6 +1085,9 @@ class MainWindow(QMainWindow):
             self._proxy_model.set_search_query("")
 
         self._table_model.set_entries(listing.entries)
+        if was_recent:
+            restore_col = self._saved_dir_sort_column if self._saved_dir_sort_column >= 0 else 0
+            self.file_view.sortByColumn(restore_col, self._saved_dir_sort_order)
         self.breadcrumbs.set_path(target)
         self.sidebar.highlight_path(target)
         self._update_nav_actions()
@@ -912,13 +1102,242 @@ class MainWindow(QMainWindow):
 
         return True
 
+    def _build_recent_entries(self) -> tuple[list[FileEntry], list[datetime | None], str | None]:
+        """Load up to 50 SQLite recent file records with bounded per-path stat metadata."""
+        if self._db is None:
+            return [], [], "Recent files history is unavailable without a database."
+
+        try:
+            records = self._db.get_recent_files(limit=100)
+        except DatabaseError as exc:
+            return [], [], f"Could not load recent files history: {exc}"
+
+        entries: list[FileEntry] = []
+        accessed_times: list[datetime | None] = []
+        seen_paths: set[str] = set()
+        hidden_flag = getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0)
+
+        for record in records:
+            if record.is_dir:
+                continue
+            entry_path = Path(os.path.abspath(record.path))
+            norm = _norm_path(entry_path)
+            if norm in seen_paths:
+                continue
+            seen_paths.add(norm)
+
+            accessed_at = _parse_iso_timestamp(record.accessed_at)
+            name = entry_path.name or record.name or str(entry_path)
+            ext = entry_path.suffix.lower()
+            is_symlink = False
+
+            try:
+                lst = os.lstat(entry_path)
+                is_symlink = stat.S_ISLNK(lst.st_mode)
+                target_st = os.stat(entry_path) if is_symlink else lst
+                is_dir = stat.S_ISDIR(target_st.st_mode)
+                attrs = getattr(target_st, "st_file_attributes", 0)
+                is_hidden = name.startswith(".") or bool(attrs & hidden_flag)
+                try:
+                    modified_at: datetime | None = datetime.fromtimestamp(target_st.st_mtime)
+                except (OSError, OverflowError, ValueError):
+                    modified_at = None
+                entries.append(
+                    FileEntry(
+                        path=entry_path,
+                        name=name,
+                        is_dir=is_dir,
+                        is_symlink=is_symlink,
+                        is_hidden=is_hidden,
+                        size_bytes=None if is_dir else target_st.st_size,
+                        modified_at=modified_at,
+                        extension="" if is_dir else ext,
+                        metadata_error="Target is now a folder" if is_dir else None,
+                    )
+                )
+            except FileNotFoundError:
+                entries.append(
+                    FileEntry(
+                        path=entry_path,
+                        name=name,
+                        is_dir=False,
+                        is_symlink=is_symlink,
+                        is_hidden=name.startswith("."),
+                        size_bytes=None,
+                        modified_at=None,
+                        extension=ext,
+                        metadata_error="File not found (moved or deleted)",
+                    )
+                )
+            except PermissionError:
+                entries.append(
+                    FileEntry(
+                        path=entry_path,
+                        name=name,
+                        is_dir=False,
+                        is_symlink=is_symlink,
+                        is_hidden=name.startswith("."),
+                        size_bytes=None,
+                        modified_at=None,
+                        extension=ext,
+                        metadata_error="Permission denied",
+                    )
+                )
+            except OSError as exc:
+                entries.append(
+                    FileEntry(
+                        path=entry_path,
+                        name=name,
+                        is_dir=False,
+                        is_symlink=is_symlink,
+                        is_hidden=name.startswith("."),
+                        size_bytes=None,
+                        modified_at=None,
+                        extension=ext,
+                        metadata_error=str(exc) or "Location unavailable",
+                    )
+                )
+
+            accessed_times.append(accessed_at)
+            if len(entries) >= 50:
+                break
+
+        return entries, accessed_times, None
+
+    def show_recent_files(self, *, record_history: bool = True) -> bool:
+        """Switch the main pane to the virtual Recent Files view."""
+        if self._location_mode == "directory":
+            header = self.file_view.horizontalHeader()
+            sort_col = header.sortIndicatorSection()
+            self._saved_dir_sort_column = sort_col if sort_col >= 0 else 0
+            self._saved_dir_sort_order = header.sortIndicatorOrder()
+
+        entries, accessed_times, error_msg = self._build_recent_entries()
+        mode_changed = self._location_mode != "recent"
+        self._location_mode = "recent"
+        self._current_path = None
+        self.recent_banner.setVisible(True)
+        self.search_input.setPlaceholderText("Search recent files...")
+
+        if error_msg is not None:
+            self.show_notice(error_msg)
+            self.statusBar().showMessage(error_msg, 5000)
+        else:
+            self.clear_notice()
+
+        if record_history:
+            current_hist = self._history[self._history_index] if self._history_index >= 0 else None
+            if current_hist is None or current_hist[0] != "recent":
+                self._history = self._history[: self._history_index + 1]
+                self._history.append(("recent", None))
+                self._history_index = len(self._history) - 1
+
+        if mode_changed:
+            self._search_timer.stop()
+            with QSignalBlocker(self.search_input):
+                self.search_input.clear()
+            self.clear_search_button.setEnabled(False)
+            self._proxy_model.set_search_query("")
+
+        self._table_model.set_recent_entries(entries, accessed_times)
+        self.file_view.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        self._proxy_model.sort(-1)
+
+        self.breadcrumbs.set_virtual_location("Recent Files", tooltip="Recently opened files")
+        self.sidebar.highlight_recent()
+        self._update_nav_actions()
+        self._sync_view_stack()
+        self._refresh_selection_and_status()
+        if error_msg is not None:
+            self.statusBar().showMessage(error_msg, 5000)
+        return True
+
+    def open_recent_containing_folder(self) -> bool:
+        """Navigate to the containing folder of the selected recent file and select it."""
+        selected = self.file_view.selected_entries()
+        if len(selected) != 1:
+            return False
+        target_entry = selected[0]
+        if not self.navigate_to(target_entry.path.parent):
+            return False
+        self._select_paths([target_entry.path])
+        return True
+
+    def remove_recent_selected(self) -> int:
+        """Remove selected entries from Recent Files SQLite history without deleting files."""
+        selected = self.file_view.selected_entries()
+        if self._db is None or not selected:
+            return 0
+
+        wanted_norm = {_norm_path(entry.path) for entry in selected}
+        removed = 0
+        try:
+            records = self._db.get_recent_files(limit=200)
+            seen_raw: set[str] = set()
+            for record in records:
+                if _norm_path(Path(os.path.abspath(record.path))) in wanted_norm:
+                    if record.path not in seen_raw:
+                        seen_raw.add(record.path)
+                        self._db.remove_recent_file(record.path)
+                        removed += 1
+            for entry in selected:
+                raw = str(entry.path)
+                if raw not in seen_raw:
+                    seen_raw.add(raw)
+                    self._db.remove_recent_file(raw)
+        except DatabaseError as exc:
+            msg = f"Could not remove recent item(s): {exc}"
+            self.show_notice(msg)
+            self.statusBar().showMessage(msg, 5000)
+            return 0
+
+        if self._location_mode == "recent":
+            self.show_recent_files(record_history=False)
+        self.statusBar().showMessage(f"Removed {len(selected)} item(s) from Recent Files.", 4000)
+        return removed
+
+    def clear_recent_history(self) -> bool:
+        """Clear SQLite recent file history after explicit user confirmation."""
+        if self._db is None:
+            return False
+        if not self._confirm_clear_recent(self):
+            return False
+
+        try:
+            self._db.clear_recent_files()
+        except DatabaseError as exc:
+            msg = f"Could not clear recent history: {exc}"
+            self.show_notice(msg)
+            self.statusBar().showMessage(msg, 5000)
+            return False
+
+        if self._location_mode == "recent":
+            self.show_recent_files(record_history=False)
+        self.statusBar().showMessage("Cleared recent file history.", 4000)
+        return True
+
+    def _on_recent_files_changed(self) -> None:
+        if self._location_mode == "recent":
+            self.show_recent_files(record_history=False)
+
+    def _activate_history_item(
+        self,
+        item: tuple[Literal["directory", "recent"], Path | None],
+    ) -> bool:
+        mode, target = item
+        if mode == "recent":
+            return self.show_recent_files(record_history=False)
+        if target is None:
+            return False
+        return self.navigate_to(target, record_history=False)
+
     def go_back(self) -> bool:
         """Navigate back in folder history."""
         if self._history_index <= 0:
             return False
         previous_index = self._history_index
         self._history_index -= 1
-        if self.navigate_to(self._history[self._history_index], record_history=False):
+        if self._activate_history_item(self._history[self._history_index]):
             return True
         self._history_index = previous_index
         self._update_nav_actions()
@@ -930,7 +1349,7 @@ class MainWindow(QMainWindow):
             return False
         previous_index = self._history_index
         self._history_index += 1
-        if self.navigate_to(self._history[self._history_index], record_history=False):
+        if self._activate_history_item(self._history[self._history_index]):
             return True
         self._history_index = previous_index
         self._update_nav_actions()
@@ -938,7 +1357,7 @@ class MainWindow(QMainWindow):
 
     def go_up(self) -> bool:
         """Navigate to the parent directory of the current folder."""
-        if self._current_path is None:
+        if self._location_mode != "directory" or self._current_path is None:
             return False
         parent = self._current_path.parent
         if _norm_path(parent) == _norm_path(self._current_path):
@@ -946,9 +1365,11 @@ class MainWindow(QMainWindow):
         return self.navigate_to(parent)
 
     def refresh(self) -> None:
-        """Reload the current folder and refresh sidebar locations/drives."""
+        """Reload the active directory or recent files view and refresh sidebar locations."""
         self.sidebar.refresh_locations()
-        if self._current_path is not None:
+        if self._location_mode == "recent":
+            self.show_recent_files(record_history=False)
+        elif self._current_path is not None:
             self.navigate_to(self._current_path, record_history=False)
 
     def _on_entry_activated(self, entry: FileEntry) -> None:
@@ -973,6 +1394,8 @@ class MainWindow(QMainWindow):
 
     def cut_selected(self) -> None:
         """Cut selected files and folders for moving."""
+        if self._location_mode != "directory":
+            return
         self.actions_controller.cut_items(
             self.file_view.selected_entries(),
             self._current_path,
@@ -984,12 +1407,16 @@ class MainWindow(QMainWindow):
 
     def rename_selected(self) -> None:
         """Rename the single selected file or folder."""
+        if self._location_mode != "directory":
+            return
         selected = self.file_view.selected_entries()
         if len(selected) == 1:
             self.actions_controller.rename_entry(selected[0])
 
     def delete_selected(self) -> None:
         """Move selected items to the Windows Recycle Bin after confirmation."""
+        if self._location_mode != "directory":
+            return
         self.actions_controller.delete_entries(self.file_view.selected_entries())
 
     def show_selected_properties(self) -> None:
@@ -1002,6 +1429,22 @@ class MainWindow(QMainWindow):
         """Build the context menu for an item click (`has_item=True`) or empty space."""
         self._update_operation_actions()
         menu = QMenu(self)
+        if self._location_mode == "recent":
+            if has_item:
+                menu.addAction(self.open_action)
+                menu.addAction(self.open_location_action)
+                menu.addSeparator()
+                menu.addAction(self.copy_action)
+                menu.addAction(self.remove_recent_action)
+                menu.addAction(self.clear_recent_action)
+                menu.addSeparator()
+                menu.addAction(self.properties_action)
+            else:
+                menu.addAction(self.refresh_action)
+                menu.addSeparator()
+                menu.addAction(self.clear_recent_action)
+            return menu
+
         if has_item:
             menu.addAction(self.open_action)
             menu.addSeparator()
@@ -1041,24 +1484,36 @@ class MainWindow(QMainWindow):
         self._update_operation_actions()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Cancel and wait safely for active background transfers before destroying QThreads."""
-        if not self.actions_controller.is_paste_busy():
-            self.actions_controller.mark_shutting_down()
-            super().closeEvent(event)
-            return
-
-        if not self._confirm_shutdown(self):
+        """Cancel and wait safely for active background transfers and previews before closing."""
+        if self._closing_in_progress:
             event.ignore()
             return
 
-        if self.actions_controller.cancel_and_wait(timeout_ms=self._shutdown_wait_ms):
-            super().closeEvent(event)
-            return
+        self._closing_in_progress = True
+        try:
+            if self.actions_controller.is_paste_busy():
+                if not self._confirm_shutdown(self):
+                    event.ignore()
+                    return
 
-        self.show_notice(
-            "A file operation is still finishing; please wait before closing the window."
-        )
-        event.ignore()
+                if not self.actions_controller.cancel_and_wait(timeout_ms=self._shutdown_wait_ms):
+                    self.show_notice(
+                        "A file operation is still finishing; please wait before closing the window."
+                    )
+                    event.ignore()
+                    return
+
+            if not self.details_panel.shutdown(timeout_ms=self._shutdown_wait_ms):
+                self.show_notice(
+                    "A file preview is still finishing; please wait before closing the window."
+                )
+                event.ignore()
+                return
+
+            self.actions_controller.mark_shutting_down()
+            super().closeEvent(event)
+        finally:
+            self._closing_in_progress = False
 
     def _select_paths(self, target_paths: list[Path]) -> None:
         """Select matching items by path in the active view after an operation."""
@@ -1109,41 +1564,64 @@ class MainWindow(QMainWindow):
         self._update_operation_actions()
 
     def _update_operation_actions(self) -> None:
-        has_dir = self._current_path is not None
+        in_recent = self._location_mode == "recent"
+        has_dir = (not in_recent) and (self._current_path is not None)
         selected = self.file_view.selected_entries()
         count = len(selected)
         has_clipboard = self.actions_controller.clipboard.has_items
         busy = self.actions_controller.is_paste_busy()
+        has_recent_rows = in_recent and self._table_model.rowCount() > 0
 
         self.new_folder_action.setEnabled(has_dir)
         self.open_action.setEnabled(count == 1)
-        self.cut_action.setEnabled(count >= 1)
-        self.copy_action.setEnabled(count >= 1)
+        self.cut_action.setEnabled(has_dir and count >= 1)
+        self.copy_action.setEnabled(
+            count >= 1 and (not in_recent or all(e.metadata_error is None for e in selected))
+        )
         self.paste_action.setEnabled(has_dir and has_clipboard and not busy)
-        self.rename_action.setEnabled(count == 1)
-        self.delete_action.setEnabled(count >= 1)
+        self.rename_action.setEnabled(has_dir and count == 1)
+        self.delete_action.setEnabled(has_dir and count >= 1)
         self.properties_action.setEnabled(count >= 1)
 
+        self.open_location_action.setEnabled(in_recent and count == 1)
+        self.remove_recent_action.setEnabled(in_recent and count >= 1 and self._db is not None)
+        self.clear_recent_action.setEnabled(has_recent_rows and self._db is not None)
+        self.recent_remove_button.setEnabled(in_recent and count >= 1 and self._db is not None)
+        self.recent_clear_button.setEnabled(has_recent_rows and self._db is not None)
+
     def _update_nav_actions(self) -> None:
+        in_recent = self._location_mode == "recent"
         self.back_action.setEnabled(self._history_index > 0)
         self.forward_action.setEnabled(
             0 <= self._history_index < len(self._history) - 1
         )
         can_go_up = (
-            self._current_path is not None
+            not in_recent
+            and self._current_path is not None
             and _norm_path(self._current_path.parent) != _norm_path(self._current_path)
         )
         self.up_action.setEnabled(can_go_up)
-        self.refresh_action.setEnabled(self._current_path is not None)
+        self.refresh_action.setEnabled(in_recent or self._current_path is not None)
         self._update_operation_actions()
 
     def _update_directory_status(self, entries: list[FileEntry]) -> None:
         query = self._proxy_model.raw_search_query()
         if query:
             visible_count = self._proxy_model.rowCount()
+            prefix = "recent files" if self._location_mode == "recent" else "items"
             self.statusBar().showMessage(
-                f"Showing {visible_count} of {len(entries)} items matching '{query}'"
+                f"Showing {visible_count} of {len(entries)} {prefix} matching '{query}'"
             )
+            return
+
+        if self._location_mode == "recent":
+            unavailable_count = sum(1 for item in entries if item.metadata_error is not None)
+            if unavailable_count:
+                self.statusBar().showMessage(
+                    f"Recent Files: {len(entries)} item(s) ({unavailable_count} unavailable)"
+                )
+            else:
+                self.statusBar().showMessage(f"Recent Files: {len(entries)} item(s)")
             return
 
         folder_count = sum(1 for item in entries if item.is_dir)
@@ -1154,7 +1632,7 @@ class MainWindow(QMainWindow):
 
     def _update_selection_status(self, selected: list[FileEntry]) -> None:
         if not selected:
-            if self._current_path is not None:
+            if self._current_path is not None or self._location_mode == "recent":
                 entries = [
                     entry
                     for row in range(self._table_model.rowCount())

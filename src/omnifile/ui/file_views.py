@@ -249,6 +249,15 @@ class EmptyStateWidget(QWidget):
         self._subtitle_label.setText("There are no visible items in this directory.")
         self._clear_button.setVisible(False)
 
+    def set_empty_recent(self) -> None:
+        """Display the empty Recent Files history state."""
+        self._icon_label.setPixmap(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView).pixmap(40, 40)
+        )
+        self._title_label.setText("No recent files")
+        self._subtitle_label.setText("Files you open will appear here for quick access.")
+        self._clear_button.setVisible(False)
+
     def set_no_search_results(self, query: str) -> None:
         """Display the no-search-matches state with a quick clear button."""
         self._icon_label.setPixmap(

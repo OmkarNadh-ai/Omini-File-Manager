@@ -105,6 +105,24 @@ class BreadcrumbBar(QWidget):
         self._path_edit.setText(str(normalized))
         self._stack.setCurrentIndex(0)
 
+    def set_virtual_location(self, title: str, *, tooltip: str = "") -> None:
+        """Display a non-filesystem location label while keeping Ctrl+L path entry active."""
+        self._current_path = None
+        self._segments = []
+        self._clear_trail_widgets()
+
+        label_btn = QPushButton(title, self._trail_container)
+        label_btn.setObjectName("BreadcrumbCurrentButton")
+        label_btn.setFlat(True)
+        label_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        if tooltip:
+            label_btn.setToolTip(tooltip)
+        self._trail_layout.addWidget(label_btn)
+        self._trail_layout.addStretch(1)
+
+        self._path_edit.clear()
+        self._stack.setCurrentIndex(0)
+
     def activate_path_editor(self) -> None:
         """Switch to the editable path input and focus it."""
         if self._current_path is not None:
@@ -141,6 +159,7 @@ class BreadcrumbBar(QWidget):
             item = self._trail_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
 
     def _rebuild_trail(self) -> None:

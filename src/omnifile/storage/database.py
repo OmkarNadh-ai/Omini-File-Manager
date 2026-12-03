@@ -315,6 +315,15 @@ class DatabaseManager:
             for row in rows
         ]
 
+    def remove_recent_file(self, path: Path | str) -> None:
+        """Remove a single entry matching `path` from recent_files history."""
+        target = Path(path)
+        with self._connection() as conn:
+            conn.execute(
+                "DELETE FROM recent_files WHERE path = ?",
+                (str(target),),
+            )
+
     def clear_recent_files(self) -> None:
         """Remove all entries from recent_files history."""
         with self._connection() as conn:

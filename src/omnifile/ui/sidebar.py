@@ -8,7 +8,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon
-from PySide6.QtWidgets import QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QPushButton,
+    QStyle,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from omnifile.core.formatting import format_size
 from omnifile.core.locations import discover_drives, get_standard_locations
@@ -23,9 +30,10 @@ def _norm_path(path: Path) -> str:
 
 
 class SidebarWidget(QWidget):
-    """Sidebar displaying standard locations (Home, Desktop, etc.) and available drives."""
+    """Sidebar displaying standard locations (Home, Desktop, etc.), Recent Files, and drives."""
 
     location_selected = Signal(object)
+    recent_files_requested = Signal()
 
     def __init__(
         self,
@@ -45,6 +53,16 @@ class SidebarWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
+        self.recent_button = QPushButton("Recent Files", self)
+        self.recent_button.setObjectName("SidebarRecentButton")
+        self.recent_button.setCheckable(True)
+        self.recent_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.recent_button.setIcon(
+            self._standard_icon(QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        )
+        self.recent_button.setIconSize(QSize(18, 18))
+        self.recent_button.clicked.connect(self._on_recent_clicked)
+
         self._tree = QTreeWidget(self)
         self._tree.setObjectName("SidebarTree")
         self._tree.setHeaderHidden(True)
@@ -55,7 +73,8 @@ class SidebarWidget(QWidget):
         self._tree.setExpandsOnDoubleClick(False)
         self._tree.itemClicked.connect(self._on_item_clicked)
 
-        layout.addWidget(self._tree)
+        layout.addWidget(self.recent_button)
+        layout.addWidget(self._tree, 1)
         self.refresh_locations()
 
     def _standard_icon(self, pixmap: QStyle.StandardPixmap) -> QIcon:
@@ -144,6 +163,8 @@ class SidebarWidget(QWidget):
 
     def highlight_path(self, path: Path) -> None:
         """Highlight the sidebar item matching `path`, or clear selection if none matches."""
+        with QSignalBlocker(self.recent_button):
+            self.recent_button.setChecked(False)
         key = _norm_path(path)
         item = self._path_items.get(key)
         with QSignalBlocker(self._tree):
@@ -152,6 +173,18 @@ class SidebarWidget(QWidget):
             else:
                 self._tree.clearSelection()
                 self._tree.setCurrentItem(None)
+
+    def highlight_recent(self) -> None:
+        """Highlight the Recent Files navigation entry and clear folder selection."""
+        with QSignalBlocker(self._tree):
+            self._tree.clearSelection()
+            self._tree.setCurrentItem(None)
+        with QSignalBlocker(self.recent_button):
+            self.recent_button.setChecked(True)
+
+    def _on_recent_clicked(self) -> None:
+        self.highlight_recent()
+        self.recent_files_requested.emit()
 
     def _on_item_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
         target = item.data(0, _PATH_ROLE)

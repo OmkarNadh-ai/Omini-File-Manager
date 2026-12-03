@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import QAbstractTableModel, QFileInfo, QModelIndex, QObject, QSortFilterProxyModel, Qt
@@ -18,29 +19,43 @@ SORT_ROLE = Qt.ItemDataRole.UserRole + 2
 _COLUMNS: tuple[str, ...] = ("Name", "Type", "Size", "Date Modified")
 
 
-def _format_entry_tooltip(entry: FileEntry) -> str:
+def _format_entry_tooltip(
+    entry: FileEntry,
+    *,
+    last_opened: datetime | None = None,
+) -> str:
     """Build a concise tooltip string from existing FileEntry metadata."""
     type_label = classify_file_type(entry.extension, is_dir=entry.is_dir)
     modified_label = format_timestamp(entry.modified_at)
-    if entry.is_dir:
-        return f"{entry.name}\nType: {type_label}\nModified: {modified_label}\n{entry.path}"
-    size_label = format_size(entry.size_bytes, is_dir=False)
-    return (
-        f"{entry.name}\nType: {type_label}\nSize: {size_label}\n"
-        f"Modified: {modified_label}\n{entry.path}"
-    )
+    lines = [entry.name, f"Type: {type_label}"]
+    if not entry.is_dir:
+        lines.append(f"Size: {format_size(entry.size_bytes, is_dir=False)}")
+    if last_opened is not None:
+        lines.append(f"Last Opened: {format_timestamp(last_opened)}")
+    else:
+        lines.append(f"Modified: {modified_label}")
+    if entry.metadata_error:
+        lines.append(f"Status: Unavailable ({entry.metadata_error})")
+    lines.append(str(entry.path))
+    return "\n".join(lines)
 
 
 class FileTableModel(QAbstractTableModel):
-    """Table model displaying Name, Type, Size, and Date Modified for FileEntry items."""
+    """Table model displaying Name, Type, Size, and Date Modified / Last Opened."""
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._entries: list[FileEntry] = []
+        self._last_opened: list[datetime | None] = []
+        self._recent_mode: bool = False
         self._cut_paths: set[str] = set()
         self._icon_provider = QFileIconProvider()
         self._icon_cache: dict[tuple[bool, str], QIcon] = {}
         self._dimmed_icon_cache: dict[tuple[bool, str], QIcon] = {}
+
+    def is_recent_mode(self) -> bool:
+        """Return True when displaying virtual Recent Files records."""
+        return self._recent_mode
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         if parent.isValid():
@@ -60,6 +75,8 @@ class FileTableModel(QAbstractTableModel):
     ) -> Any:
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
             if 0 <= section < len(_COLUMNS):
+                if section == 3 and self._recent_mode:
+                    return "Last Opened"
                 return _COLUMNS[section]
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.TextAlignmentRole:
             if section == 2:
@@ -69,14 +86,35 @@ class FileTableModel(QAbstractTableModel):
 
     def set_entries(self, entries: list[FileEntry]) -> None:
         """Replace the model contents with a new directory listing."""
+        mode_changed = self._recent_mode
         self.beginResetModel()
+        self._recent_mode = False
+        self._last_opened = []
         self._entries = list(entries)
         self.endResetModel()
+        if mode_changed:
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 3, 3)
+
+    def set_recent_entries(
+        self,
+        entries: list[FileEntry],
+        accessed_times: list[datetime | None],
+    ) -> None:
+        """Replace model contents with virtual Recent Files records ordered newest-first."""
+        mode_changed = not self._recent_mode
+        self.beginResetModel()
+        self._recent_mode = True
+        self._entries = list(entries)
+        self._last_opened = list(accessed_times)
+        self.endResetModel()
+        if mode_changed:
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 3, 3)
 
     def clear(self) -> None:
         """Remove all entries from the model."""
         self.beginResetModel()
         self._entries = []
+        self._last_opened = []
         self.endResetModel()
 
     def set_cut_paths(self, paths: list[Any]) -> None:
@@ -157,6 +195,11 @@ class FileTableModel(QAbstractTableModel):
             return None
 
         entry = self._entries[row]
+        last_opened = (
+            self._last_opened[row]
+            if self._recent_mode and row < len(self._last_opened)
+            else None
+        )
 
         if role == ENTRY_ROLE:
             return entry
@@ -165,11 +208,15 @@ class FileTableModel(QAbstractTableModel):
             if col == 0:
                 return entry.name
             if col == 1:
-                return classify_file_type(entry.extension, is_dir=entry.is_dir)
+                type_text = classify_file_type(entry.extension, is_dir=entry.is_dir)
+                if self._recent_mode and entry.metadata_error:
+                    return f"{type_text} (Unavailable)"
+                return type_text
             if col == 2:
                 return format_size(entry.size_bytes, is_dir=entry.is_dir)
             if col == 3:
-                return format_timestamp(entry.modified_at)
+                ts = last_opened if self._recent_mode else entry.modified_at
+                return format_timestamp(ts)
 
         if role == SORT_ROLE:
             if col == 0:
@@ -179,13 +226,15 @@ class FileTableModel(QAbstractTableModel):
             if col == 2:
                 return -1 if entry.is_dir or entry.size_bytes is None else entry.size_bytes
             if col == 3:
-                return entry.modified_at.timestamp() if entry.modified_at is not None else 0.0
+                ts = last_opened if self._recent_mode else entry.modified_at
+                return ts.timestamp() if ts is not None else 0.0
 
         if role == Qt.ItemDataRole.DecorationRole and col == 0:
-            return self.icon_for_entry(entry, dimmed=self.is_cut_entry(entry))
+            dimmed = self.is_cut_entry(entry) or (self._recent_mode and bool(entry.metadata_error))
+            return self.icon_for_entry(entry, dimmed=dimmed)
 
         if role == Qt.ItemDataRole.ForegroundRole:
-            if self.is_cut_entry(entry):
+            if self.is_cut_entry(entry) or (self._recent_mode and entry.metadata_error):
                 return QBrush(QColor("#94a3b8"))
             return None
 
@@ -195,7 +244,10 @@ class FileTableModel(QAbstractTableModel):
             return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         if role == Qt.ItemDataRole.ToolTipRole:
-            return _format_entry_tooltip(entry)
+            return _format_entry_tooltip(
+                entry,
+                last_opened=last_opened if self._recent_mode else None,
+            )
 
         return None
 

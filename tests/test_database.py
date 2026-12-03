@@ -74,6 +74,46 @@ def test_recent_files_upsert_ordering_and_pruning(tmp_path: Path) -> None:
     assert db.get_recent_files() == []
 
 
+def test_remove_recent_file_normalization_idempotency_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = DatabaseManager(tmp_path / "omnifile.db")
+
+    first = tmp_path / "First.txt"
+    second = tmp_path / "Second.txt"
+    third = tmp_path / "Third.txt"
+    db.add_recent_file(first)
+    db.add_recent_file(second)
+    db.add_recent_file(third)
+
+    # Remove middle item using Path input; remaining order preserved
+    db.remove_recent_file(second)
+    remaining = db.get_recent_files(limit=10)
+    assert [r.name for r in remaining] == ["Third.txt", "First.txt"]
+
+    # Remove using string with forward slashes (normalized via Path identically to add_recent_file)
+    db.remove_recent_file(first.as_posix())
+    assert [r.name for r in db.get_recent_files(limit=10)] == ["Third.txt"]
+
+    # Removing the same entry twice or a nonexistent entry is harmless
+    db.remove_recent_file(first)
+    db.remove_recent_file(tmp_path / "does_not_exist.txt")
+    assert [r.name for r in db.get_recent_files(limit=10)] == ["Third.txt"]
+
+    # Case-sensitivity matches existing add_recent_file primary-key semantics
+    different_case = str(third).swapcase()
+    db.remove_recent_file(different_case)
+    assert [r.name for r in db.get_recent_files(limit=10)] == ["Third.txt"]
+
+    # Database failure translates through the DatabaseError hierarchy
+    def raise_perm(*_args, **_kwargs):
+        raise PermissionError("Read-only database")
+
+    monkeypatch.setattr(sqlite3, "connect", raise_perm)
+    with pytest.raises(DatabaseAccessError):
+        db.remove_recent_file(third)
+
+
 def test_corrupted_database_raises_without_discarding_file(tmp_path: Path) -> None:
     db_file = tmp_path / "corrupt.db"
     corrupt_bytes = b"NOT A VALID SQLITE FILE - PRESERVE ME"

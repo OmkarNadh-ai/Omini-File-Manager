@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QFileInfo, Qt
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QFileIconProvider,
     QFormLayout,
@@ -23,6 +23,12 @@ from PySide6.QtWidgets import (
 
 from omnifile.core.formatting import classify_file_type, format_size, format_timestamp
 from omnifile.core.models import FileEntry
+from omnifile.ui.preview_widget import PreviewWidget
+from omnifile.ui.preview_worker import PreviewLoader
+
+
+def _norm_path(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
 
 
 class DetailsPanel(QWidget):
@@ -33,12 +39,17 @@ class DetailsPanel(QWidget):
         parent: QWidget | None = None,
         *,
         icon_lookup: Callable[[FileEntry], QIcon] | None = None,
+        preview_loader: PreviewLoader | None = None,
+        shutdown_wait_ms: int = 1500,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("DetailsPanel")
         self._icon_lookup = icon_lookup
         self._icon_provider = QFileIconProvider()
         self._icon_cache: dict[tuple[bool, str], QIcon] = {}
+        self._shutdown_wait_ms = max(10, shutdown_wait_ms)
+        self._closing_in_progress = False
+        self._active_preview_signature: tuple[str, int | None, float | None] | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -134,6 +145,23 @@ class DetailsPanel(QWidget):
         content_layout.addWidget(self._warning_label)
         content_layout.addWidget(divider)
         content_layout.addLayout(form)
+
+        self._preview_divider = QFrame(content)
+        self._preview_divider.setObjectName("DetailsDivider")
+        self._preview_divider.setFrameShape(QFrame.Shape.HLine)
+
+        self._preview_header = QLabel("Preview", content)
+        self._preview_header.setObjectName("DetailsSectionHeader")
+
+        self._preview_widget = PreviewWidget(
+            content,
+            loader=preview_loader,
+            shutdown_wait_ms=self._shutdown_wait_ms,
+        )
+
+        content_layout.addWidget(self._preview_divider)
+        content_layout.addWidget(self._preview_header)
+        content_layout.addWidget(self._preview_widget)
         content_layout.addStretch(1)
 
         scroll.setWidget(content)
@@ -205,8 +233,53 @@ class DetailsPanel(QWidget):
 
         return None
 
+    @property
+    def preview_widget(self) -> PreviewWidget:
+        """Return the embedded PreviewWidget."""
+        return self._preview_widget
+
+    def preview_state(self) -> str:
+        """Return the current preview state name."""
+        return self._preview_widget.current_state()
+
+    def shutdown(self, *, timeout_ms: int = 3000) -> bool:
+        """Cancel active preview work and safely wait for any background thread."""
+        return self._preview_widget.shutdown(timeout_ms=timeout_ms)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Safely drain active preview loading before allowing widget destruction."""
+        if self._closing_in_progress:
+            event.ignore()
+            return
+
+        self._closing_in_progress = True
+        try:
+            if self.shutdown(timeout_ms=self._shutdown_wait_ms):
+                self._reset_preview()
+                super().closeEvent(event)
+                return
+            event.ignore()
+        finally:
+            self._closing_in_progress = False
+
+    def _set_preview_visible(self, visible: bool) -> None:
+        self._preview_divider.setVisible(visible)
+        self._preview_header.setVisible(visible)
+        self._preview_widget.setVisible(visible)
+
+    def _reset_preview(self) -> None:
+        self._active_preview_signature = None
+        self._preview_widget.clear()
+        self._set_preview_visible(False)
+
+    @staticmethod
+    def _entry_signature(entry: FileEntry) -> tuple[str, int | None, float | None]:
+        mod_ts = entry.modified_at.timestamp() if entry.modified_at is not None else None
+        return (_norm_path(entry.path), entry.size_bytes, mod_ts)
+
     def show_placeholder(self) -> None:
         """Show the empty-selection placeholder."""
+        self._reset_preview()
         self._warning_label.setVisible(False)
         self._warning_label.clear()
         self._stack.setCurrentIndex(0)
@@ -246,12 +319,30 @@ class DetailsPanel(QWidget):
         if warning:
             self._warning_label.setText(f"Unavailable metadata: {warning}")
             self._warning_label.setVisible(True)
-        else:
-            self._warning_label.setVisible(False)
-            self._warning_label.clear()
+            self._reset_preview()
+            return
+
+        self._warning_label.setVisible(False)
+        self._warning_label.clear()
+
+        if entry.is_dir:
+            self._reset_preview()
+            return
+
+        signature = self._entry_signature(entry)
+        self._set_preview_visible(True)
+        if (
+            self._active_preview_signature == signature
+            and self._preview_widget.current_state() != "empty"
+        ):
+            return
+
+        self._active_preview_signature = signature
+        self._preview_widget.request_preview(entry.path)
 
     def _show_multiple(self, entries: list[FileEntry]) -> None:
         """Display a non-recursive summary for multiple selected items."""
+        self._reset_preview()
         self._stack.setCurrentIndex(1)
         self._item_icon_label.setPixmap(
             self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon).pixmap(48, 48)

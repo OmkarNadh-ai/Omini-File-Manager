@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -124,6 +125,7 @@ class FileActionController(QObject):
     refresh_requested = Signal(object, list)
     cut_paths_changed = Signal(list)
     clipboard_changed = Signal()
+    recent_files_changed = Signal()
     status_message = Signal(str, int)
     notice_message = Signal(str)
 
@@ -235,7 +237,9 @@ class FileActionController(QObject):
             return navigate_cb(entry.path)
 
         try:
-            os.lstat(entry.path)
+            lst = os.lstat(entry.path)
+            if stat.S_ISLNK(lst.st_mode):
+                os.stat(entry.path)
         except FileNotFoundError:
             msg = f"Cannot open '{entry.name}': File no longer exists."
             self.status_message.emit(msg, 5000)
@@ -280,6 +284,7 @@ class FileActionController(QObject):
         if self._db is not None:
             try:
                 self._db.add_recent_file(entry.path, is_dir=False)
+                self.recent_files_changed.emit()
             except DatabaseError:
                 pass
 

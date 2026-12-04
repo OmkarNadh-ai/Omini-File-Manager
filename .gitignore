@@ -24,6 +24,15 @@ dist/
 *.egg-info/
 .eggs/
 *.manifest
+*.pkg
+*.pyz
+*.toc
+warn-*.txt
+xref-*.html
+/*.spec
+
+# Generated Windows installer
+installer_output/
 
 # Local SQLite databases
 *.db

@@ -1,5 +1,4 @@
 ; Inno Setup 6 installer script for OmniFile Manager (64-bit Windows)
-; Note: No custom .ico file exists in the repository, so SetupIconFile is intentionally omitted.
 ; User database and preferences (%LOCALAPPDATA%\OmniFileManager\omnifile.db) live outside {app}
 ; and are never touched, overwritten, or removed during installation or uninstallation.
 
@@ -8,6 +7,7 @@
 #define MyAppPublisher "Omkar Nath"
 #define MyAppExeName "OmniFileManager.exe"
 #define MyAppDistDir "..\dist\OmniFileManager"
+#define MyAppIconFile "..\assets\icons\OmniFileManager.ico"
 
 [Setup]
 AppId={{1108E993-F467-42EB-853E-BF78347C8ABF}
@@ -32,6 +32,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 Uninstallable=yes
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
+SetupIconFile={#MyAppIconFile}
 CloseApplications=yes
 RestartApplications=no
 VersionInfoVersion={#MyAppVersion}.0
@@ -51,8 +52,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#MyAppDistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

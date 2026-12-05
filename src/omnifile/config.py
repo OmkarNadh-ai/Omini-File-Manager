@@ -9,6 +9,7 @@ from omnifile import __version__
 
 APP_NAME = "OmniFile Manager"
 APP_ORG = "OmniFileManager"
+APP_USER_MODEL_ID = "OmniFileManager.Desktop"
 APP_VERSION = __version__
 
 

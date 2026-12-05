@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
 import sys
 from pathlib import Path
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from omnifile.config import APP_NAME, APP_ORG, APP_VERSION
+from omnifile.config import APP_NAME, APP_ORG, APP_USER_MODEL_ID, APP_VERSION
 from omnifile.core.models import AppPreferences
 from omnifile.storage.database import DatabaseError, DatabaseManager
+from omnifile.ui.icons import get_app_icon
 from omnifile.ui.main_window import MainWindow
 from omnifile.ui.theme import ThemeManager, normalize_theme_name
 
@@ -85,8 +87,19 @@ def create_database_manager() -> tuple[DatabaseManager | None, str | None]:
         return None, str(exc)
 
 
+def _configure_windows_app_id(app_id: str = APP_USER_MODEL_ID) -> None:
+    """Set a stable Windows AppUserModelID for taskbar grouping and icon binding."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except (AttributeError, OSError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     """Initialize QApplication and launch OmniFile Manager."""
+    _configure_windows_app_id()
     app = QApplication.instance()
     if app is None:
         app = QApplication(argv if argv is not None else sys.argv)
@@ -95,6 +108,9 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName(APP_ORG)
     app.setApplicationVersion(APP_VERSION)
     app.setStyle("Fusion")
+    app_icon = get_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
 
     db, db_warning = create_database_manager()
     startup_prefs = load_startup_preferences(db)

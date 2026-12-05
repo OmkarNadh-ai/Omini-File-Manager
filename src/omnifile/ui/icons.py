@@ -7,10 +7,16 @@ from collections.abc import Callable
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
+from omnifile.config import get_resource_path
 from omnifile.ui.theme import parse_color
 
 _FALLBACK_ICON_NAME = "__fallback__"
 _ICON_CACHE: dict[tuple[str, str, int, int], QIcon] = {}
+_APP_ICON_CACHE: dict[str, QIcon] = {}
+APP_ICON_PATHS = (
+    "assets/icons/OmniFileManager.ico",
+    "assets/icons/OmniFileManager.png",
+)
 
 
 def _resolve_dpr(dpr: float | None) -> float:
@@ -293,8 +299,29 @@ def get_icon(
 def clear_icon_cache() -> None:
     """Clear all cached vector icons."""
     _ICON_CACHE.clear()
+    _APP_ICON_CACHE.clear()
 
 
 def icon_cache_size() -> int:
     """Return number of cached vector icon variants."""
     return len(_ICON_CACHE)
+
+
+def get_app_icon() -> QIcon:
+    """Return the centralized application icon resolved via `get_resource_path`."""
+    for rel_path in APP_ICON_PATHS:
+        candidate = get_resource_path(rel_path)
+        cache_key = str(candidate)
+        cached = _APP_ICON_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            if not candidate.is_file():
+                continue
+        except OSError:
+            continue
+        icon = QIcon(cache_key)
+        if not icon.isNull():
+            _APP_ICON_CACHE[cache_key] = icon
+            return icon
+    return QIcon()

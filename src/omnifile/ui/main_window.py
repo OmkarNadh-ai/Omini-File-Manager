@@ -69,7 +69,7 @@ from omnifile.ui.details_panel import DetailsPanel
 from omnifile.ui.file_actions import FileActionController
 from omnifile.ui.file_model import FileSortProxyModel, FileTableModel
 from omnifile.ui.file_views import EmptyStateWidget, FileGridView, FileListView
-from omnifile.ui.icons import get_icon
+from omnifile.ui.icons import get_app_icon, get_icon
 from omnifile.ui.sidebar import SidebarWidget
 from omnifile.ui.storage_view import StorageAnalysisView
 from omnifile.ui.storage_worker import StorageScanLoader
@@ -235,6 +235,9 @@ class MainWindow(QMainWindow):
                 self._view_mode = "list"
 
         self.setWindowTitle(APP_NAME)
+        app_icon = get_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
         self.resize(1120, 700)
         self.setMinimumSize(860, 540)
 
